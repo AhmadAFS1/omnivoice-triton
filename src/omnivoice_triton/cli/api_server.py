@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import io
+import json
 import logging
+import math
 import os
 import re
 import threading
@@ -15,10 +18,12 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from enum import Enum
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
+import anyio
 import numpy as np
 import soundfile as sf
 import torch
@@ -31,17 +36,23 @@ from omnivoice.utils.lang_map import LANG_NAME_TO_ID, lang_display_name
 
 from omnivoice_triton import ALL_RUNNER_NAMES, __version__, create_runner
 from omnivoice_triton.models.base_runner import require_cuda_available
+from omnivoice_triton.models.graph_memory import GraphMemoryAdmissionError
 from omnivoice_triton.serving import (
     ClonePromptCache,
     GenerationBatcher,
     GenerationBatchKey,
     GPUMetricsMonitor,
     PendingGeneration,
+    QueueFullError,
     WorkerCallbackConfig,
     WorkerLifecycleReporter,
     WorkerRuntimeState,
     is_cuda_fault,
     prompt_to_cpu,
+)
+from omnivoice_triton.serving.response_cache import (
+    CompleteResponseCache,
+    ResponseCacheFullError,
 )
 from omnivoice_triton.serving.sentence_pauses import PAUSE_SECONDS, split_sentences
 
@@ -61,6 +72,7 @@ DEFAULT_BATCH_BUCKET_SIZES = (1, 2, 4, 8, 16, 32)
 DEFAULT_REGISTERED_CLONE_PROMPT_STORE_SIZE = 256
 DEFAULT_TOKEN_ESTIMATE_CACHE_SIZE = 4096
 DEFAULT_DECODE_POSTPROCESS_WORKERS = max(1, min(4, os.cpu_count() or 1))
+DEFAULT_REQUEST_CPU_WORKERS = max(1, min(8, os.cpu_count() or 1))
 DEFAULT_MAX_CUDA_GRAPHS = 8
 DEFAULT_PREWARM_CLONE_BATCH_SIZES: tuple[int, ...] = ()
 DEFAULT_PREWARM_CLONE_SEQUENCE_LENGTHS: tuple[int, ...] = ()
@@ -121,18 +133,82 @@ class RegisteredClonePromptStore:
         self.storage_device = storage_device
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, Any] = OrderedDict()
+        self._reference_ids: dict[tuple[str, str | None, bool], str] = {}
+        self._id_references: dict[str, tuple[str, str | None, bool]] = {}
+        self._registration_events: dict[
+            tuple[str, str | None, bool], threading.Event
+        ] = {}
 
-    def register(self, prompt: Any) -> str:
+    def reference_id(self, key: tuple[str, str | None, bool]) -> str | None:
+        with self._lock:
+            prompt_id = self._reference_ids.get(key)
+            if prompt_id is not None and prompt_id in self._entries:
+                self._entries.move_to_end(prompt_id)
+                return prompt_id
+            if prompt_id is not None:
+                self._reference_ids.pop(key, None)
+                self._id_references.pop(prompt_id, None)
+            return None
+
+    def get_or_register(
+        self, key: tuple[str, str | None, bool], factory: Callable[[], str]
+    ) -> str:
+        """Coalesce registration outside the CUDA owner and registry lock.
+
+        HTTP callers use the bounded preparation pool. Never call this blocking
+        method on the CUDA owner: its factory submits work to that same owner.
+        """
+        while True:
+            existing_id = self.reference_id(key)
+            if existing_id is not None:
+                return existing_id
+            with self._lock:
+                event = self._registration_events.get(key)
+                if event is None:
+                    event = threading.Event()
+                    self._registration_events[key] = event
+                    break
+            event.wait()
+        try:
+            return factory()
+        finally:
+            with self._lock:
+                self._registration_events.pop(key, None)
+                event.set()
+
+    def register(
+        self,
+        prompt: Any,
+        *,
+        reference_key: tuple[str, str | None, bool] | None = None,
+    ) -> str:
         if self.max_size <= 0:
             raise RuntimeError("Registered clone prompt store is disabled.")
+        if reference_key is not None:
+            existing_id = self.reference_id(reference_key)
+            if existing_id is not None:
+                return existing_id
 
         prompt_id = uuid4().hex[:12]
         stored = self._prepare_prompt(prompt)
         with self._lock:
+            # GPU registration is serialized by the owner thread. Keep the
+            # registry correct for direct concurrent callers too.
+            if reference_key is not None:
+                existing_id = self._reference_ids.get(reference_key)
+                if existing_id is not None and existing_id in self._entries:
+                    self._entries.move_to_end(existing_id)
+                    return existing_id
             self._entries[prompt_id] = stored
             self._entries.move_to_end(prompt_id)
+            if reference_key is not None:
+                self._reference_ids[reference_key] = prompt_id
+                self._id_references[prompt_id] = reference_key
             while len(self._entries) > self.max_size:
-                self._entries.popitem(last=False)
+                evicted_id, _ = self._entries.popitem(last=False)
+                evicted_key = self._id_references.pop(evicted_id, None)
+                if evicted_key is not None:
+                    self._reference_ids.pop(evicted_key, None)
         return prompt_id
 
     def get(self, prompt_id: str) -> Any | None:
@@ -226,6 +302,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Patch all decoder layers for Triton/Hybrid runners.",
     )
     parser.add_argument(
+        "--disable-unused-kv-cache",
+        action="store_true",
+        help="Skip LLM KV-cache construction unused by iterative generation.",
+    )
+    parser.add_argument(
+        "--split-cfg",
+        action="store_true",
+        help="Experimental split guidance for faster/hybrid; changes FP16 numerics.",
+    )
+    parser.add_argument(
+        "--fused-rope",
+        action="store_true",
+        help=(
+            "Experimental fused rotary embedding for Triton/Hybrid FP16 CUDA "
+            "with --disable-unused-kv-cache; requires default layer patching, "
+            "SDPA, and no clone graph prewarm."
+        ),
+    )
+    parser.add_argument(
         "--device",
         default=None,
         help="Device to use. Auto-detected if not specified.",
@@ -235,6 +330,30 @@ def build_parser() -> argparse.ArgumentParser:
         default="fp16",
         choices=["bf16", "fp16", "fp32"],
         help="Runner dtype.",
+    )
+    parser.add_argument(
+        "--response-cache-max-bytes",
+        type=int,
+        default=0,
+        help="Opt-in complete-WAV reuse and duplicate coalescing (0 disables).",
+    )
+    parser.add_argument(
+        "--response-cache-ttl",
+        type=float,
+        default=600.0,
+        help="WAV reuse lifetime in seconds; 0 only coalesces inflight duplicates.",
+    )
+    parser.add_argument(
+        "--response-cache-max-inflight-keys",
+        type=int,
+        default=64,
+        help="Maximum distinct shared responses being generated at once.",
+    )
+    parser.add_argument(
+        "--response-cache-max-waiters",
+        type=int,
+        default=4096,
+        help="Maximum callers waiting for shared responses (HTTP 429 when full).",
     )
     parser.add_argument("--ip", default="0.0.0.0", help="Server IP to bind to.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Server port.")
@@ -274,6 +393,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAX_BATCH_REQUESTS,
         help="Maximum number of requests to merge into one model.generate() call.",
+    )
+    parser.add_argument(
+        "--max-pending-requests",
+        type=int,
+        default=64,
+        help="Maximum prepared requests waiting for a GPU batch (HTTP 429 when full).",
+    )
+    parser.add_argument(
+        "--max-pending-gpu-tasks",
+        type=int,
+        default=16,
+        help="Maximum reference/cache tasks waiting for the GPU (HTTP 429 when full).",
     )
     parser.add_argument(
         "--max-batch-target-tokens",
@@ -318,6 +449,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Worker threads for CPU-side audio postprocessing after decode.",
     )
     parser.add_argument(
+        "--audio-decode-batch-size",
+        type=int,
+        default=1,
+        help="Opt-in maximum equal-length audio-token sequences decoded together "
+        "(1 preserves serial audio decoding).",
+    )
+    parser.add_argument(
         "--max-cuda-graphs",
         type=int,
         default=DEFAULT_MAX_CUDA_GRAPHS,
@@ -325,6 +463,27 @@ def build_parser() -> argparse.ArgumentParser:
             "Maximum CUDA Graph shapes to retain for faster/hybrid runners "
             "(default: 8). "
             "Use 0 to disable graph caching."
+        ),
+    )
+    parser.add_argument(
+        "--max-cuda-graph-row-tokens",
+        type=int,
+        default=0,
+        help=(
+            "Opt-in normalized batch-times-sequence budget for retained CUDA Graphs "
+            "and estimated capture headroom admission (faster/hybrid only). "
+            "0 preserves existing behavior; this is not a total VRAM limit."
+        ),
+    )
+    parser.add_argument(
+        "--cuda-graph-capture-after-calls",
+        type=int,
+        default=0,
+        help=(
+            "Opt-in eager model forwards per new shape before graph capture "
+            "(faster/hybrid; requires --max-cuda-graph-row-tokens). "
+            "Counts denoising steps, not HTTP requests. 0 preserves capture on "
+            "first use; 16 defers the first sixteen forwards."
         ),
     )
     parser.add_argument(
@@ -428,7 +587,11 @@ def _worker_unavailable_response(runtime: WorkerRuntimeState) -> JSONResponse:
 
 
 def _runtime_error_status(exc: RuntimeError) -> int:
-    """503 when the CUDA context failed (retry on another worker), otherwise 500."""
+    """Distinguish overload, a failed CUDA context, and other runtime failures."""
+    if isinstance(exc, QueueFullError):
+        return 429
+    if isinstance(exc, GraphMemoryAdmissionError):
+        return 503
     return 503 if is_cuda_fault(exc) else 500
 
 
@@ -441,8 +604,10 @@ def _parse_env_nonnegative_float(name: str, default: float) -> float:
     except ValueError:
         logger.warning("Ignoring invalid %s=%r; using %.2f", name, raw, default)
         return default
-    if parsed < 0.0:
-        logger.warning("Ignoring negative %s=%r; using %.2f", name, raw, default)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        logger.warning(
+            "Ignoring nonfinite or negative %s=%r; using %.2f", name, raw, default
+        )
         return default
     return parsed
 
@@ -455,8 +620,8 @@ def _parse_nonnegative_float(name: str, raw: str | None, default: float) -> floa
         parsed = float(value)
     except ValueError as exc:
         raise HTTPException(400, detail=f"{name} must be a number.") from exc
-    if parsed < 0.0:
-        raise HTTPException(400, detail=f"{name} must be >= 0.")
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise HTTPException(400, detail=f"{name} must be finite and >= 0.")
     return parsed
 
 
@@ -468,8 +633,8 @@ def _parse_optional_positive_float(name: str, raw: str | None) -> float | None:
         parsed = float(value)
     except ValueError as exc:
         raise HTTPException(400, detail=f"{name} must be a number.") from exc
-    if parsed <= 0.0:
-        raise HTTPException(400, detail=f"{name} must be > 0.")
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise HTTPException(400, detail=f"{name} must be finite and > 0.")
     return parsed
 
 
@@ -486,6 +651,8 @@ def _parse_optional_duration(raw: str | None) -> float | None:
         parsed = float(value)
     except ValueError as exc:
         raise HTTPException(400, detail="duration must be a number.") from exc
+    if not math.isfinite(parsed):
+        raise HTTPException(400, detail="duration must be finite.")
     if parsed <= 0.0:
         return None
     return parsed
@@ -551,12 +718,20 @@ def _parse_batch_bucket_sizes(raw: str | None) -> tuple[int, ...]:
 
 def _to_numpy(audio: Any) -> np.ndarray:
     if isinstance(audio, list):
+        if not audio:
+            raise HTTPException(500, detail="Model returned empty audio.")
         audio = audio[0]
     if isinstance(audio, torch.Tensor):
         audio = audio.squeeze().cpu().float().numpy()
     waveform = np.asarray(audio, dtype=np.float32).squeeze()
     if waveform.ndim != 1:
         waveform = waveform.reshape(-1)
+    if not waveform.size:
+        raise HTTPException(500, detail="Model returned empty audio.")
+    if not np.isfinite(waveform).all():
+        raise HTTPException(500, detail="Model returned non-finite audio.")
+    if not np.any(waveform):
+        raise HTTPException(500, detail="Model returned all-zero audio.")
     return np.clip(waveform, -1.0, 1.0)
 
 
@@ -783,6 +958,7 @@ def _build_batch_key(
     )
 
 
+@torch.inference_mode()
 def _create_voice_clone_prompt(
     model: Any,
     *,
@@ -850,6 +1026,31 @@ def _save_output(
     return output_path
 
 
+def _validate_fused_rope_options(
+    *,
+    runner_name: str,
+    device: str,
+    dtype: str,
+    disable_unused_kv_cache: bool,
+    full_triton_patch: bool,
+    enable_sage_attention: bool,
+    prewarm_clone_batch_sizes: tuple[int, ...] = (),
+    prewarm_clone_sequence_lengths: tuple[int, ...] = (),
+) -> None:
+    if runner_name not in {"triton", "hybrid"}:
+        raise ValueError("--fused-rope requires a triton or hybrid runner.")
+    if not device.startswith("cuda") or dtype != "fp16":
+        raise ValueError("--fused-rope requires CUDA and dtype fp16.")
+    if not disable_unused_kv_cache:
+        raise ValueError("--fused-rope requires --disable-unused-kv-cache.")
+    if full_triton_patch:
+        raise ValueError("--fused-rope does not support --full-triton-patch.")
+    if enable_sage_attention:
+        raise ValueError("--fused-rope does not support --sage-attention.")
+    if prewarm_clone_batch_sizes or prewarm_clone_sequence_lengths:
+        raise ValueError("--fused-rope does not support clone graph prewarm.")
+
+
 def _build_runner(
     runner_name: str,
     *,
@@ -859,17 +1060,54 @@ def _build_runner(
     enable_sage_attention: bool,
     full_triton_patch: bool,
     decode_postprocess_workers: int,
+    audio_decode_batch_size: int,
     max_cuda_graphs: int,
     runner_factory: Callable[..., Any],
+    disable_unused_kv_cache: bool = False,
+    split_cfg: bool = False,
+    max_cuda_graph_row_tokens: int = 0,
+    cuda_graph_capture_after_calls: int = 0,
+    fused_rope: bool = False,
 ) -> Any:
     kwargs: dict[str, Any] = {
         "device": device,
         "model_id": model_checkpoint,
         "dtype": dtype,
         "decode_postprocess_workers": decode_postprocess_workers,
+        "audio_decode_batch_size": audio_decode_batch_size,
     }
     if runner_name in {"faster", "hybrid"}:
         kwargs["max_cuda_graphs"] = max(0, int(max_cuda_graphs))
+    if max_cuda_graph_row_tokens:
+        if runner_name not in {"faster", "hybrid"}:
+            raise ValueError(
+                "--max-cuda-graph-row-tokens is only supported for "
+                "faster/hybrid runners."
+            )
+        kwargs["max_cuda_graph_row_tokens"] = max_cuda_graph_row_tokens
+    if cuda_graph_capture_after_calls:
+        if runner_name not in {"faster", "hybrid"} or not max_cuda_graph_row_tokens:
+            raise ValueError(
+                "Deferred capture requires faster/hybrid and "
+                "--max-cuda-graph-row-tokens."
+            )
+        kwargs["cuda_graph_capture_after_calls"] = cuda_graph_capture_after_calls
+    if disable_unused_kv_cache:
+        kwargs["disable_unused_kv_cache"] = True
+    if fused_rope:
+        _validate_fused_rope_options(
+            runner_name=runner_name,
+            device=device,
+            dtype=dtype,
+            disable_unused_kv_cache=disable_unused_kv_cache,
+            full_triton_patch=full_triton_patch,
+            enable_sage_attention=enable_sage_attention,
+        )
+        kwargs["fused_rope"] = True
+    if split_cfg:
+        if runner_name not in {"faster", "hybrid"}:
+            raise ValueError("--split-cfg is only supported for faster/hybrid runners.")
+        kwargs["split_cfg"] = True
     if full_triton_patch:
         if runner_name not in {"triton", "hybrid"}:
             raise ValueError(
@@ -916,11 +1154,21 @@ def create_app(
     allow_lazy_asr: bool = False,
     enable_sage_attention: bool = False,
     full_triton_patch: bool = False,
+    disable_unused_kv_cache: bool = False,
+    split_cfg: bool = False,
     decode_postprocess_workers: int = DEFAULT_DECODE_POSTPROCESS_WORKERS,
+    audio_decode_batch_size: int = 1,
+    response_cache_max_bytes: int = 0,
+    response_cache_ttl: float = 600.0,
+    response_cache_max_inflight_keys: int = 64,
+    response_cache_max_waiters: int = 4096,
     max_cuda_graphs: int = DEFAULT_MAX_CUDA_GRAPHS,
+    max_cuda_graph_row_tokens: int = 0,
     save_dir: str | None = None,
     batch_collect_ms: float = DEFAULT_BATCH_COLLECT_MS,
     max_batch_requests: int = DEFAULT_MAX_BATCH_REQUESTS,
+    max_pending_requests: int = 64,
+    max_pending_gpu_tasks: int = 16,
     max_batch_target_tokens: int = DEFAULT_MAX_BATCH_TARGET_TOKENS,
     max_batch_conditioning_tokens: int = DEFAULT_MAX_BATCH_CONDITIONING_TOKENS,
     max_batch_padding_ratio: float = DEFAULT_MAX_BATCH_PADDING_RATIO,
@@ -937,9 +1185,50 @@ def create_app(
     server_port: int = DEFAULT_PORT,
     start_worker_callback: bool = True,
     runner_factory: Callable[..., Any] | None = None,
+    cuda_graph_capture_after_calls: int = 0,
+    fused_rope: bool = False,
 ) -> FastAPI:
     """Create the FastAPI app."""
+    if audio_decode_batch_size < 1:
+        raise ValueError("audio_decode_batch_size must be at least 1.")
+    if (
+        not isinstance(max_cuda_graph_row_tokens, int)
+        or isinstance(max_cuda_graph_row_tokens, bool)
+        or max_cuda_graph_row_tokens < 0
+    ):
+        raise ValueError("max_cuda_graph_row_tokens must be an integer >= 0.")
+    if max_cuda_graph_row_tokens and runner_name not in {"faster", "hybrid"}:
+        raise ValueError(
+            "--max-cuda-graph-row-tokens is only supported for faster/hybrid runners."
+        )
+    if (
+        not isinstance(cuda_graph_capture_after_calls, int)
+        or isinstance(cuda_graph_capture_after_calls, bool)
+        or cuda_graph_capture_after_calls < 0
+    ):
+        raise ValueError("cuda_graph_capture_after_calls must be an integer >= 0.")
+    if cuda_graph_capture_after_calls and (
+        runner_name not in {"faster", "hybrid"} or not max_cuda_graph_row_tokens
+    ):
+        raise ValueError(
+            "Deferred capture requires faster/hybrid and --max-cuda-graph-row-tokens."
+        )
+    if response_cache_max_bytes < 0 or response_cache_ttl < 0:
+        raise ValueError("Complete-response cache limits must be nonnegative.")
+    if response_cache_max_inflight_keys < 1 or response_cache_max_waiters < 1:
+        raise ValueError("Complete-response admission limits must be positive.")
     resolved_device = device or get_best_device()
+    if fused_rope:
+        _validate_fused_rope_options(
+            runner_name=runner_name,
+            device=resolved_device,
+            dtype=dtype,
+            disable_unused_kv_cache=disable_unused_kv_cache,
+            full_triton_patch=full_triton_patch,
+            enable_sage_attention=enable_sage_attention,
+            prewarm_clone_batch_sizes=prewarm_clone_batch_sizes,
+            prewarm_clone_sequence_lengths=prewarm_clone_sequence_lengths,
+        )
     if resolved_device.startswith("cuda"):
         require_cuda_available()
     elif runner_name != "base":
@@ -955,6 +1244,25 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # Prompt preparation may wait for GPU work. Keep those waits outside the
+        # shared AnyIO limiter used by /health, /drain and other control routes.
+        # Construct inside the app's event loop, never as a process-global limiter.
+        app.state.response_cache = CompleteResponseCache(
+            max_bytes=response_cache_max_bytes,
+            ttl_s=response_cache_ttl,
+            max_inflight_keys=response_cache_max_inflight_keys,
+            max_waiters=response_cache_max_waiters,
+        )
+        app.state.request_cpu_limiter = anyio.CapacityLimiter(
+            DEFAULT_REQUEST_CPU_WORKERS
+        )
+        # Cold voice uploads also must not delay WAV encoding for hot requests.
+        app.state.prompt_prepare_limiter = anyio.CapacityLimiter(
+            DEFAULT_REQUEST_CPU_WORKERS
+        )
+        optional_runner_options: dict[str, Any] = {}
+        if fused_rope:
+            optional_runner_options["fused_rope"] = True
         runner = _build_runner(
             runner_name,
             model_checkpoint=model_checkpoint,
@@ -962,9 +1270,15 @@ def create_app(
             dtype=dtype,
             enable_sage_attention=enable_sage_attention,
             full_triton_patch=full_triton_patch,
+            disable_unused_kv_cache=disable_unused_kv_cache,
+            split_cfg=split_cfg,
             decode_postprocess_workers=decode_postprocess_workers,
+            audio_decode_batch_size=audio_decode_batch_size,
             max_cuda_graphs=max_cuda_graphs,
+            max_cuda_graph_row_tokens=max_cuda_graph_row_tokens,
+            cuda_graph_capture_after_calls=cuda_graph_capture_after_calls,
             runner_factory=factory,
+            **optional_runner_options,
         )
         runner.load_model()
         model = runner.model
@@ -997,6 +1311,8 @@ def create_app(
             model,
             collect_ms=batch_collect_ms,
             max_batch_requests=max_batch_requests,
+            max_pending_requests=max_pending_requests,
+            max_pending_gpu_tasks=max_pending_gpu_tasks,
             max_batch_target_tokens=max_batch_target_tokens,
             max_batch_conditioning_tokens=max_batch_conditioning_tokens,
             max_batch_padding_ratio=max_batch_padding_ratio,
@@ -1068,21 +1384,35 @@ def create_app(
         finally:
             worker_reporter = app.state.worker_lifecycle_reporter
             app.state.worker_runtime.request_drain()
-            idle = app.state.worker_runtime.wait_for_idle(
-                _parse_env_nonnegative_float(
-                    "LINGUA_WORKER_DRAIN_TIMEOUT_SECONDS", 30.0
-                )
+            timeout_s = _parse_env_nonnegative_float(
+                "LINGUA_WORKER_DRAIN_TIMEOUT_SECONDS", 30.0
             )
-            if not idle:
-                logger.warning(
-                    "Worker shutdown continuing with active_requests=%s",
-                    app.state.worker_runtime.snapshot()["active_requests"],
-                )
+            deadline = time.monotonic() + timeout_s
+            cache_idle = await app.state.response_cache.close(timeout_s=timeout_s)
+            idle = cache_idle and await anyio.to_thread.run_sync(
+                app.state.worker_runtime.wait_for_idle,
+                max(0.0, deadline - time.monotonic()),
+            )
             if worker_reporter is not None:
                 worker_reporter.stop()
                 app.state.worker_lifecycle_reporter = None
+            if idle and app.state.batcher is not None:
+                # HTTP cancellation can detach a waiter from an already running
+                # CUDA batch. Request counters alone cannot prove GPU ownership
+                # has ended: the owner thread must actually stop before unload.
+                idle = await anyio.to_thread.run_sync(
+                    lambda: app.state.batcher.close(
+                        timeout_s=max(0.0, deadline - time.monotonic())
+                    )
+                )
+            if not idle:
+                # A CUDA call cannot be preempted by cancelling its HTTP waiter.
+                # Keep resources alive until the supervisor restarts the process.
+                raise RuntimeError(
+                    "Worker shutdown timed out with active generation; "
+                    "model resources retained, process restart required."
+                )
             if app.state.batcher is not None:
-                app.state.batcher.close()
                 app.state.batcher = None
             app.state.gpu_metrics_monitor = None
             if app.state.runner is not None:
@@ -1104,7 +1434,14 @@ def create_app(
     app.state.enable_sage_attention = enable_sage_attention
     app.state.full_triton_patch = full_triton_patch
     app.state.decode_postprocess_workers = decode_postprocess_workers
+    app.state.audio_decode_batch_size = audio_decode_batch_size
+    app.state.disable_unused_kv_cache = disable_unused_kv_cache
+    app.state.split_cfg = split_cfg
+    app.state.fused_rope = fused_rope
+    app.state.response_cache = None
     app.state.max_cuda_graphs = max(0, int(max_cuda_graphs))
+    app.state.max_cuda_graph_row_tokens = max_cuda_graph_row_tokens
+    app.state.cuda_graph_capture_after_calls = cuda_graph_capture_after_calls
     app.state.save_dir = Path(save_dir) if save_dir else None
     app.state.runner = None
     app.state.sample_rate = DEFAULT_SAMPLE_RATE
@@ -1143,6 +1480,7 @@ def create_app(
         model = getattr(runner, "model", None)
         graph_metrics: dict[str, Any] = {}
         generation_metrics: dict[str, Any] = {}
+        inference_optimizations: dict[str, Any] = {}
         gpu_metrics: dict[str, Any] = {"available": False, "reason": "not_initialized"}
         last_batch_gpu_metrics: dict[str, Any] | None = None
         if runner is not None and hasattr(runner, "get_cuda_graph_metrics"):
@@ -1155,6 +1493,11 @@ def create_app(
                 generation_metrics = runner.get_generation_metrics()
             except Exception:  # pragma: no cover - health should stay resilient
                 logger.exception("Failed to collect generation metrics.")
+        if runner is not None and hasattr(runner, "get_inference_optimization_metrics"):
+            try:
+                inference_optimizations = runner.get_inference_optimization_metrics()
+            except Exception:  # pragma: no cover - health should stay resilient
+                logger.exception("Failed to collect inference optimization metrics.")
         gpu_monitor = app.state.gpu_metrics_monitor
         if gpu_monitor is not None:
             try:
@@ -1180,9 +1523,21 @@ def create_app(
             "sage_attention": bool(app.state.enable_sage_attention),
             "full_triton_patch": bool(app.state.full_triton_patch),
             "decode_postprocess_workers": int(app.state.decode_postprocess_workers),
+            "audio_decode_batch_size": int(app.state.audio_decode_batch_size),
+            "disable_unused_kv_cache": bool(app.state.disable_unused_kv_cache),
+            "llm_use_cache": getattr(
+                getattr(getattr(model, "llm", None), "config", None), "use_cache", None
+            ),
+            "split_cfg": bool(app.state.split_cfg),
+            "fused_rope": bool(app.state.fused_rope),
+            "inference_optimizations": inference_optimizations,
+            "response_cache": app.state.response_cache.snapshot(),
             "max_cuda_graphs": int(app.state.max_cuda_graphs),
+            "max_cuda_graph_row_tokens": app.state.max_cuda_graph_row_tokens,
+            "cuda_graph_capture_after_calls": app.state.cuda_graph_capture_after_calls,
             "batch_collect_ms": app.state.batch_collect_ms,
             "max_batch_requests": app.state.max_batch_requests,
+            "batcher_queue": app.state.batcher.queue_snapshot(),
             "max_batch_target_tokens": app.state.max_batch_target_tokens,
             "max_batch_conditioning_tokens": app.state.max_batch_conditioning_tokens,
             "max_batch_padding_ratio": app.state.max_batch_padding_ratio,
@@ -1310,7 +1665,7 @@ def create_app(
         return worker_status()
 
     @app.post("/clone-prompts")
-    def register_clone_prompt(
+    async def register_clone_prompt(
         ref_audio: UploadFile = File(...),
         ref_text: str | None = Form(None),
         preprocess_prompt: bool = Form(True),
@@ -1335,22 +1690,65 @@ def create_app(
         ref_text_value = _normalize_text(ref_text)
 
         try:
-            ref_audio_bytes = ref_audio.file.read()
+            ref_audio_bytes = await ref_audio.read()
             if not ref_audio_bytes:
                 raise HTTPException(400, detail="ref_audio is empty.")
 
-            prompt_id = _on_gpu_thread(
-                "clone_prompt_register",
-                lambda: prompt_store.register(
-                    _create_voice_clone_prompt(
-                        runner.model,
-                        ref_audio_bytes=ref_audio_bytes,
-                        ref_text=ref_text_value,
-                        preprocess_prompt=preprocess_prompt,
-                        asr_load_lock=app.state.asr_load_lock,
-                        allow_lazy_asr=app.state.allow_lazy_asr,
+            def _create_prompt() -> Any:
+                return _create_voice_clone_prompt(
+                    runner.model,
+                    ref_audio_bytes=ref_audio_bytes,
+                    ref_text=ref_text_value,
+                    preprocess_prompt=preprocess_prompt,
+                    asr_load_lock=app.state.asr_load_lock,
+                    allow_lazy_asr=app.state.allow_lazy_asr,
+                )
+
+            def _register() -> tuple[str, str]:
+                cache = app.state.clone_prompt_cache
+                if cache is None or cache.max_size <= 0:
+                    return (
+                        _on_gpu_thread(
+                            "clone_prompt_register",
+                            lambda: prompt_store.register(_create_prompt()),
+                        ),
+                        "disabled",
                     )
-                ),
+                reference_key = (
+                    hashlib.sha256(ref_audio_bytes).hexdigest(),
+                    ref_text_value,
+                    preprocess_prompt,
+                )
+                existing_id = prompt_store.reference_id(reference_key)
+                if existing_id is not None:
+                    return existing_id, "registered_hit"
+                # Block only this dedicated preparation pool, never the shared
+                # health/control pool or the CUDA owner. The factory completes
+                # its GPU-to-CPU copy on that owner before publishing the prompt.
+                prepared = cache.get_or_create(
+                    ref_audio_bytes=ref_audio_bytes,
+                    ref_text=ref_text_value,
+                    preprocess_prompt=preprocess_prompt,
+                    factory=lambda: _on_gpu_thread(
+                        "clone_prompt_prepare",
+                        lambda: prompt_to_cpu(_create_prompt()),
+                    ),
+                )
+                return (
+                    prompt_store.get_or_register(
+                        reference_key,
+                        lambda: _on_gpu_thread(
+                            "clone_prompt_register_cached",
+                            lambda: prompt_store.register(
+                                prepared.prompt, reference_key=reference_key
+                            ),
+                        ),
+                    ),
+                    "prepared_" + prepared.source,
+                )
+
+            prompt_id, cache_source = await anyio.to_thread.run_sync(
+                _register, limiter=app.state.prompt_prepare_limiter
             )
             finished_at = _utc_now()
             duration_ms = (time.perf_counter() - started_perf) * 1000.0
@@ -1390,16 +1788,30 @@ def create_app(
                 "prompt_audio_tokens": prompt_audio_tokens,
                 "ref_text": getattr(stored_prompt, "ref_text", None),
                 "stored_device": stored_device,
+                "cache_source": cache_source,
             }
         except HTTPException:
             raise
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
-            logger.exception("request_id=%s status=runtime_error", request_id)
+            status_code = _runtime_error_status(exc)
+            if status_code == 429 or isinstance(exc, GraphMemoryAdmissionError):
+                # Queue saturation is normal backpressure, not an inference fault.
+                # Tracebacks for thousands of rejected arrivals block the event loop.
+                logger.info(
+                    "request_id=%s status=overloaded reason=%s", request_id, exc
+                )
+            else:
+                logger.exception("request_id=%s status=runtime_error", request_id)
             raise HTTPException(
-                status_code=_runtime_error_status(exc),
+                status_code=status_code,
                 detail=str(exc),
+                headers=(
+                    {"Retry-After": "1"}
+                    if isinstance(exc, GraphMemoryAdmissionError)
+                    else None
+                ),
             ) from exc
         except Exception as exc:  # pragma: no cover - defensive server guard
             logger.exception("request_id=%s status=unexpected_error", request_id)
@@ -1668,12 +2080,111 @@ def create_app(
             "clone_prompt_cache_entries": len(clone_prompt_cache or ()),
         }
 
+    def _reuse_complete_responses(function):
+        @wraps(function)
+        async def wrapped(**kwargs):
+            cache = app.state.response_cache
+            # Retain validation, upload lifetime and server-side save semantics.
+            if (
+                cache is None
+                or not cache.enabled
+                or app.state.save_dir is not None
+                or kwargs.get("ref_audio") is not None
+            ):
+                return await function(**kwargs)
+            runtime = app.state.worker_runtime.snapshot()
+            if runtime["draining"] or runtime["cuda_fault"] is not None:
+                return _worker_unavailable_response(app.state.worker_runtime)
+            if kwargs.get("mode") == GenerateMode.clone:
+                prompt = _normalize_text(kwargs.get("prompt_id"))
+                store = app.state.registered_clone_prompts
+                if (
+                    prompt is None
+                    or store is None
+                    or store.get(prompt) is None
+                    or kwargs.get("ref_text") is not None
+                ):
+                    return await function(**kwargs)
+            try:
+                # One loaded-model namespace per cache; include every bound form
+                # field. Never merge voices, languages or generation settings.
+                raw = json.dumps(
+                    kwargs,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+            except (TypeError, ValueError):
+                return await function(**kwargs)
+            key = hashlib.sha256(raw.encode()).hexdigest()
+            started = _utc_now()
+            started_perf = time.perf_counter()
+            try:
+                entry, source = await cache.run(key, lambda: function(**kwargs))
+            except ResponseCacheFullError as exc:
+                raise HTTPException(429, detail=str(exc)) from exc
+            # Every caller gets its own HTTP metadata. A copied WAV is not a new
+            # GPU execution; never copy old inference timing as new work.
+            finished = _utc_now()
+            headers = dict(entry.headers)
+            origin = headers.get("x-omnivoice-request-id", "")
+            if source != "generated":
+                for name in list(headers):
+                    if name.startswith("x-omnivoice-") and any(
+                        part in name
+                        for part in (
+                            "-ms",
+                            "batch-",
+                            "vram",
+                            "gpu-",
+                            "rtf",
+                            "saved-path",
+                        )
+                    ):
+                        del headers[name]
+                for name in ["queue-wait", "batch-exec", "generate-total"]:
+                    headers[f"X-OmniVoice-{name}-Ms"] = "0.00"
+                headers["X-OmniVoice-Batch-Requests"] = "0"
+            for name in [
+                "x-omnivoice-request-id",
+                "x-omnivoice-started-at",
+                "x-omnivoice-finished-at",
+                "x-omnivoice-latency-ms",
+            ]:
+                headers.pop(name, None)
+            elapsed_ms = (time.perf_counter() - started_perf) * 1000
+            headers.update(
+                {
+                    "X-OmniVoice-Request-Id": uuid4().hex[:12],
+                    "X-OmniVoice-Origin-Request-Id": origin,
+                    "X-OmniVoice-Started-At": _iso_utc(started),
+                    "X-OmniVoice-Finished-At": _iso_utc(finished),
+                    "X-OmniVoice-Latency-Ms": f"{elapsed_ms:.2f}",
+                    "X-OmniVoice-Response-Source": source,
+                    "X-OmniVoice-Inference-Executed": str(
+                        source == "generated"
+                        and entry.status_code == 200
+                        and entry.media_type == "audio/wav"
+                    ).lower(),
+                }
+            )
+            return Response(
+                entry.body,
+                status_code=entry.status_code,
+                media_type=entry.media_type,
+                headers=headers,
+            )
+
+        return wrapped
+
     @app.post(
         "/generate",
         response_class=Response,
         responses={200: {"content": {"audio/wav": {}}}},
     )
-    def generate(
+    @_reuse_complete_responses
+    async def generate(
         mode: GenerateMode = Form(...),
         text: str = Form(...),
         language: str | None = Form(None),
@@ -1818,61 +2329,73 @@ def create_app(
             voice_clone_prompt = None
             if mode == GenerateMode.clone:
                 prompt_started_perf = time.perf_counter()
-                if prompt_id_value is not None:
-                    prompt_store = app.state.registered_clone_prompts
-                    if prompt_store is None or prompt_store.max_size <= 0:
-                        raise HTTPException(
-                            503,
-                            detail="Registered clone prompt store is disabled.",
-                        )
-                    voice_clone_prompt = prompt_store.get(prompt_id_value)
-                    if voice_clone_prompt is None:
-                        raise HTTPException(404, detail="Unknown prompt_id.")
-                    prompt_source = "prompt_id"
-                else:
-                    assert ref_audio is not None  # for type checkers
-                    ref_audio_bytes = ref_audio.file.read()
-                    if not ref_audio_bytes:
-                        raise HTTPException(400, detail="ref_audio is empty.")
 
-                    prompt_cache = app.state.clone_prompt_cache
-
-                    def _create_prompt() -> Any:
-                        return _on_gpu_thread(
-                            "clone_prompt_upload",
-                            lambda: prompt_to_cpu(
-                                _create_voice_clone_prompt(
-                                    model,
-                                    ref_audio_bytes=ref_audio_bytes,
-                                    ref_text=ref_text_value,
-                                    preprocess_prompt=preprocess_prompt,
-                                    asr_load_lock=app.state.asr_load_lock,
-                                    allow_lazy_asr=app.state.allow_lazy_asr,
-                                )
-                            ),
-                        )
-
-                    if prompt_cache is None:
-                        voice_clone_prompt = _create_prompt()
-                        prompt_source = "cache_disabled"
+                def _prepare_clone_prompt() -> None:
+                    nonlocal voice_clone_prompt, prompt_source
+                    if prompt_id_value is not None:
+                        prompt_store = app.state.registered_clone_prompts
+                        if prompt_store is None or prompt_store.max_size <= 0:
+                            raise HTTPException(
+                                503,
+                                detail="Registered clone prompt store is disabled.",
+                            )
+                        voice_clone_prompt = prompt_store.get(prompt_id_value)
+                        if voice_clone_prompt is None:
+                            raise HTTPException(404, detail="Unknown prompt_id.")
+                        prompt_source = "prompt_id"
                     else:
-                        prompt_result = prompt_cache.get_or_create(
-                            ref_audio_bytes=ref_audio_bytes,
-                            ref_text=ref_text_value,
-                            preprocess_prompt=preprocess_prompt,
-                            factory=_create_prompt,
-                        )
-                        voice_clone_prompt = prompt_result.prompt
-                        prompt_source = f"upload_{prompt_result.source}"
+                        assert ref_audio is not None  # for type checkers
+                        ref_audio_bytes = ref_audio.file.read()
+                        if not ref_audio_bytes:
+                            raise HTTPException(400, detail="ref_audio is empty.")
+
+                        prompt_cache = app.state.clone_prompt_cache
+
+                        def _create_prompt() -> Any:
+                            return _on_gpu_thread(
+                                "clone_prompt_upload",
+                                lambda: prompt_to_cpu(
+                                    _create_voice_clone_prompt(
+                                        model,
+                                        ref_audio_bytes=ref_audio_bytes,
+                                        ref_text=ref_text_value,
+                                        preprocess_prompt=preprocess_prompt,
+                                        asr_load_lock=app.state.asr_load_lock,
+                                        allow_lazy_asr=app.state.allow_lazy_asr,
+                                    )
+                                ),
+                            )
+
+                        if prompt_cache is None:
+                            voice_clone_prompt = _create_prompt()
+                            prompt_source = "cache_disabled"
+                        else:
+                            prompt_result = prompt_cache.get_or_create(
+                                ref_audio_bytes=ref_audio_bytes,
+                                ref_text=ref_text_value,
+                                preprocess_prompt=preprocess_prompt,
+                                factory=_create_prompt,
+                            )
+                            voice_clone_prompt = prompt_result.prompt
+                            prompt_source = f"upload_{prompt_result.source}"
+
+                await anyio.to_thread.run_sync(
+                    _prepare_clone_prompt,
+                    limiter=(
+                        app.state.request_cpu_limiter
+                        if prompt_id_value is not None
+                        else app.state.prompt_prepare_limiter
+                    ),
+                )
                 prompt_prepare_ms = (time.perf_counter() - prompt_started_perf) * 1000.0
 
             batched_instruct = None
             if mode in {GenerateMode.design, GenerateMode.clone} and instruct_value:
                 batched_instruct = instruct_value
 
-            results = []
-            for sentence in sentences:
-                batch_estimate_started_perf = time.perf_counter()
+            def _prepare_generation(
+                sentence: str,
+            ) -> tuple[PendingGeneration, GenerationBatchKey]:
                 target_tokens = _estimate_target_tokens(
                     model,
                     text=sentence,
@@ -1889,9 +2412,6 @@ def create_app(
                     denoise=gen_config.denoise,
                     token_cache=app.state.token_estimate_cache,
                 )
-                batch_estimate_ms += (
-                    time.perf_counter() - batch_estimate_started_perf
-                ) * 1000.0
                 batch_key = _build_batch_key(
                     model,
                     voice_clone_prompt=voice_clone_prompt,
@@ -1913,9 +2433,22 @@ def create_app(
                     batch_key=batch_key,
                     generation_config=gen_config,
                 )
+                return pending, batch_key
+
+            results = []
+            for sentence in sentences:
+                batch_estimate_started_perf = time.perf_counter()
+                pending, batch_key = await anyio.to_thread.run_sync(
+                    _prepare_generation,
+                    sentence,
+                    limiter=app.state.request_cpu_limiter,
+                )
+                batch_estimate_ms += (
+                    time.perf_counter() - batch_estimate_started_perf
+                ) * 1000.0
                 if not results:
                     pre_batch_ms = (time.perf_counter() - request_started_perf) * 1000.0
-                results.append(batcher.submit(pending))
+                results.append(await batcher.submit_async(pending))
 
             batch_result = results[0]
             if len(results) > 1:
@@ -1942,26 +2475,36 @@ def create_app(
                 )
 
             response_encode_started_perf = time.perf_counter()
-            audio = _to_numpy(batch_result.audio)
-            sample_rate = int(
-                getattr(model, "sampling_rate", app.state.sample_rate)
-                or app.state.sample_rate
-            )
-            if len(results) > 1:
-                gap = np.zeros(round(sample_rate * PAUSE_SECONDS), dtype=audio.dtype)
-                parts = [audio]
-                for result in results[1:]:
-                    parts.extend((gap, _to_numpy(result.audio)))
-                audio = np.concatenate(parts)
-            wav_bytes = _to_wav_bytes(audio, sample_rate)
-            if app.state.save_dir is not None:
-                saved_path = _save_output(
-                    wav_bytes=wav_bytes,
-                    save_dir=app.state.save_dir,
-                    mode=mode,
-                    text=text_value,
-                    request_id=request_id,
+
+            def _encode_response() -> tuple[np.ndarray, int, bytes]:
+                nonlocal saved_path
+                audio = _to_numpy(batch_result.audio)
+                sample_rate = int(
+                    getattr(model, "sampling_rate", app.state.sample_rate)
+                    or app.state.sample_rate
                 )
+                if len(results) > 1:
+                    gap = np.zeros(
+                        round(sample_rate * PAUSE_SECONDS), dtype=audio.dtype
+                    )
+                    parts = [audio]
+                    for result in results[1:]:
+                        parts.extend((gap, _to_numpy(result.audio)))
+                    audio = np.concatenate(parts)
+                wav_bytes = _to_wav_bytes(audio, sample_rate)
+                if app.state.save_dir is not None:
+                    saved_path = _save_output(
+                        wav_bytes=wav_bytes,
+                        save_dir=app.state.save_dir,
+                        mode=mode,
+                        text=text_value,
+                        request_id=request_id,
+                    )
+                return audio, sample_rate, wav_bytes
+
+            audio, sample_rate, wav_bytes = await anyio.to_thread.run_sync(
+                _encode_response, limiter=app.state.request_cpu_limiter
+            )
             response_encode_ms = (
                 time.perf_counter() - response_encode_started_perf
             ) * 1000.0
@@ -2145,10 +2688,23 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
-            logger.exception("request_id=%s status=runtime_error", request_id)
+            status_code = _runtime_error_status(exc)
+            if status_code == 429 or isinstance(exc, GraphMemoryAdmissionError):
+                # Admission rejection is normal backpressure, not an inference fault.
+                # Tracebacks for thousands of rejected arrivals block the event loop.
+                logger.info(
+                    "request_id=%s status=overloaded reason=%s", request_id, exc
+                )
+            else:
+                logger.exception("request_id=%s status=runtime_error", request_id)
             raise HTTPException(
-                status_code=_runtime_error_status(exc),
+                status_code=status_code,
                 detail=str(exc),
+                headers=(
+                    {"Retry-After": "1"}
+                    if isinstance(exc, GraphMemoryAdmissionError)
+                    else None
+                ),
             ) from exc
         except Exception as exc:  # pragma: no cover - defensive server guard
             logger.exception("request_id=%s status=unexpected_error", request_id)
@@ -2201,11 +2757,23 @@ def main(argv: list[str] | None = None) -> None:
         allow_lazy_asr=args.allow_lazy_asr,
         enable_sage_attention=args.sage_attention,
         full_triton_patch=args.full_triton_patch,
+        disable_unused_kv_cache=args.disable_unused_kv_cache,
+        split_cfg=args.split_cfg,
+        fused_rope=args.fused_rope,
         decode_postprocess_workers=args.decode_postprocess_workers,
+        audio_decode_batch_size=args.audio_decode_batch_size,
+        response_cache_max_bytes=args.response_cache_max_bytes,
+        response_cache_ttl=args.response_cache_ttl,
+        response_cache_max_inflight_keys=args.response_cache_max_inflight_keys,
+        response_cache_max_waiters=args.response_cache_max_waiters,
         max_cuda_graphs=args.max_cuda_graphs,
+        max_cuda_graph_row_tokens=args.max_cuda_graph_row_tokens,
+        cuda_graph_capture_after_calls=args.cuda_graph_capture_after_calls,
         save_dir=args.save_dir,
         batch_collect_ms=args.batch_collect_ms,
         max_batch_requests=args.max_batch_requests,
+        max_pending_requests=args.max_pending_requests,
+        max_pending_gpu_tasks=args.max_pending_gpu_tasks,
         max_batch_target_tokens=args.max_batch_target_tokens,
         max_batch_conditioning_tokens=args.max_batch_conditioning_tokens,
         max_batch_padding_ratio=args.max_batch_padding_ratio,

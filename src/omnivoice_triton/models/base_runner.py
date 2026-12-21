@@ -1,9 +1,13 @@
 """Base OmniVoice runner using HuggingFace transformers."""
 
+import contextlib
 import logging
 import threading
 import time
+from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from importlib.metadata import version
 from typing import Any
 
 import numpy as np
@@ -93,6 +97,79 @@ def _ensure_audio_batch(audio: np.ndarray | Any) -> np.ndarray:
     return waveform
 
 
+def _decode_audio_token_batch(
+    results: list[Any],
+    *,
+    audio_tokenizer: Any,
+    sampling_rate: int,
+    cross_fade_chunks: Callable[..., Any],
+    max_batch_size: int = 1,
+) -> list[np.ndarray]:
+    """Decode equal-shaped token sequences together without padding any audio.
+
+    The default preserves the original one-at-a-time decoder path. Opt-in batching
+    changes only the codec batch dimension: generated token IDs, sequence lengths,
+    chunk crossfades, output order and postprocessing remain unchanged. Different
+    batch shapes can select different GPU convolution algorithms, so callers must
+    qualify numerical and speech quality rather than assume bitwise equivalence.
+    """
+    tokenizer_device = audio_tokenizer.device
+
+    def decode_one(tokens: Any) -> np.ndarray:
+        if isinstance(tokens, list):
+            chunk_audios = [
+                audio_tokenizer.decode(t.to(tokenizer_device).unsqueeze(0))
+                .audio_values[0]
+                .detach()
+                .cpu()
+                .numpy()
+                for t in tokens
+            ]
+            return _ensure_audio_batch(cross_fade_chunks(chunk_audios, sampling_rate))
+        return _ensure_audio_batch(
+            audio_tokenizer.decode(tokens.to(tokenizer_device).unsqueeze(0))
+            .audio_values[0]
+            .detach()
+            .cpu()
+            .numpy()
+        )
+
+    if max_batch_size <= 1:
+        return [decode_one(tokens) for tokens in results]
+
+    decoded: list[np.ndarray | None] = [None] * len(results)
+    groups: dict[tuple[Any, ...], list[tuple[int, torch.Tensor]]] = defaultdict(list)
+    for index, tokens in enumerate(results):
+        if isinstance(tokens, list):
+            # Long-form chunk boundaries and crossfade order stay exactly as before.
+            decoded[index] = decode_one(tokens)
+            continue
+        key = (tuple(tokens.shape), tokens.dtype, tokens.device)
+        groups[key].append((index, tokens))
+
+    for entries in groups.values():
+        for start in range(0, len(entries), max_batch_size):
+            batch = entries[start : start + max_batch_size]
+            if len(batch) == 1:
+                index, tokens = batch[0]
+                decoded[index] = decode_one(tokens)
+                continue
+            # Exact lengths only: zero padding can alter codec boundary samples.
+            stacked = torch.stack([tokens for _, tokens in batch]).to(tokenizer_device)
+            audio_values = audio_tokenizer.decode(stacked).audio_values
+            if audio_values.shape[0] != len(batch):
+                raise RuntimeError(
+                    "Audio tokenizer returned an invalid batch dimension"
+                )
+            audio_arrays = audio_values.detach().cpu().numpy()
+            for offset, (index, _) in enumerate(batch):
+                decoded[index] = _ensure_audio_batch(audio_arrays[offset])
+
+    if any(audio is None for audio in decoded):
+        raise RuntimeError("Audio tokenizer did not return every requested waveform")
+    return [audio for audio in decoded if audio is not None]
+
+
 def _resolve_postprocess_mode(value: Any) -> str:
     """Normalize postprocess mode names across bool and string inputs."""
     if isinstance(value, bool):
@@ -149,17 +226,58 @@ class BaseRunner:
         dtype: Model dtype ("bf16", "fp16", "fp32").
     """
 
+    _supports_split_cfg = False
+    _supports_graph_memory = False
+    _supports_fused_rope = False
+
     def __init__(
         self,
         device: str = "cuda",
         model_id: str = DEFAULT_MODEL_ID,
         dtype: str | torch.dtype = "fp16",
         decode_postprocess_workers: int = 0,
+        audio_decode_batch_size: int = 1,
+        disable_unused_kv_cache: bool = False,
+        split_cfg: bool = False,
+        max_cuda_graph_row_tokens: int = 0,
+        fused_rope: bool = False,
     ) -> None:
         self.device = device
         self.model_id = model_id
         self.dtype = _resolve_dtype(dtype)
         self.decode_postprocess_workers = max(0, int(decode_postprocess_workers))
+        self.audio_decode_batch_size = max(1, int(audio_decode_batch_size))
+        self.disable_unused_kv_cache = bool(disable_unused_kv_cache)
+        self.split_cfg = bool(split_cfg)
+        if not isinstance(fused_rope, bool):
+            raise ValueError("fused_rope must be boolean.")
+        if fused_rope and (
+            not self._supports_fused_rope
+            or self.dtype != torch.float16
+            or not str(device).startswith("cuda")
+            or not disable_unused_kv_cache
+        ):
+            raise ValueError(
+                "Experimental fused RoPE requires triton/hybrid, CUDA, FP16 "
+                "and disable_unused_kv_cache=True."
+            )
+        self.fused_rope = fused_rope
+        self._fused_rope_patch: Any | None = None
+        self._fused_rope_reservation_token = object()
+        if self.split_cfg and not self._supports_split_cfg:
+            raise ValueError("Experimental split CFG requires faster or hybrid runner.")
+        if (
+            not isinstance(max_cuda_graph_row_tokens, int)
+            or isinstance(max_cuda_graph_row_tokens, bool)
+            or max_cuda_graph_row_tokens < 0
+        ):
+            raise ValueError("max_cuda_graph_row_tokens must be an integer >= 0.")
+        if max_cuda_graph_row_tokens and not self._supports_graph_memory:
+            raise ValueError(
+                "CUDA Graph memory policy requires faster or hybrid runner."
+            )
+        self.max_cuda_graph_row_tokens = max_cuda_graph_row_tokens
+        self._split_cfg_patch: Any | None = None
         self._model: Any = None
         self._decode_postprocess_executor: ThreadPoolExecutor | None = None
         self._generation_metrics_lock = threading.Lock()
@@ -180,6 +298,14 @@ class BaseRunner:
             dtype=self.dtype,
         )
 
+        if self.disable_unused_kv_cache:
+            llm_config = getattr(getattr(self._model, "llm", None), "config", None)
+            if llm_config is None or not hasattr(llm_config, "use_cache"):
+                raise RuntimeError("Loaded model does not expose llm.config.use_cache.")
+            # Iterative bidirectional inference never reuses the returned KV state.
+            # Configure this before any graph capture, never on live cached graphs.
+            llm_config.use_cache = False
+
         if self.decode_postprocess_workers > 1:
             self._decode_postprocess_executor = ThreadPoolExecutor(
                 max_workers=self.decode_postprocess_workers,
@@ -188,6 +314,76 @@ class BaseRunner:
         self._install_generation_metrics(self._model)
         vram_gb = _max_memory_allocated_gb()
         logger.info("Model loaded. VRAM: %.2f GB", vram_gb)
+
+    def _install_split_cfg(self) -> None:
+        """Install outside the CUDA Graph wrapper after a supported runner loads."""
+        if not self.split_cfg:
+            return
+        if version("omnivoice") != "0.1.4":
+            raise RuntimeError(
+                "Experimental split CFG requires pinned OmniVoice 0.1.4."
+            )
+        if self._split_cfg_patch is not None:
+            raise RuntimeError(
+                "Unload the previous model before reinstalling split CFG."
+            )
+        from omnivoice_triton.models.split_cfg import SplitGuidancePatch
+
+        self._split_cfg_patch = SplitGuidancePatch(self._model)
+        self._split_cfg_patch.enable()
+
+    @contextlib.contextmanager
+    def _fused_rope_startup(self):
+        if not self.fused_rope:
+            yield
+            return
+        from omnivoice_triton.models.rotary import reserve_fused_rope_startup
+
+        with reserve_fused_rope_startup(self._fused_rope_reservation_token):
+            try:
+                yield
+            except BaseException:
+                # The unload fence refuses to drop resources after an unsafe
+                # owner/CUDA failure; the supervisor must then retire this process.
+                self.unload_model()
+                raise
+
+    def _install_fused_rope(self):
+        if not self.fused_rope:
+            return
+        from omnivoice_triton.models.rotary import FusedRoPEPatch
+
+        self._fused_rope_patch = FusedRoPEPatch(
+            self._model, reservation_token=self._fused_rope_reservation_token
+        )
+        self._fused_rope_patch.enable()
+
+    def _prepare_fused_rope_unload(self):
+        if self._fused_rope_patch is not None:
+            self._fused_rope_patch.prepare_disable()
+
+    def _detach_fused_rope_outer(self):
+        if self._fused_rope_patch is not None:
+            self._fused_rope_patch.detach_outer()
+
+    def get_inference_optimization_metrics(self) -> dict[str, Any]:
+        """Report effective settings without touching CUDA from a health thread."""
+        llm_config = getattr(getattr(self._model, "llm", None), "config", None)
+        patch = self._split_cfg_patch
+        rotary = self._fused_rope_patch
+        return {
+            "disable_unused_kv_cache": self.disable_unused_kv_cache,
+            "llm_use_cache": getattr(llm_config, "use_cache", None),
+            "split_cfg_requested": self.split_cfg,
+            "split_cfg_enabled": bool(patch is not None and patch.active),
+            "split_cfg_experimental": True,
+            "split_cfg_metrics": patch.metrics() if patch is not None else None,
+            "fused_rope_requested": self.fused_rope,
+            "fused_rope_enabled": bool(rotary is not None and rotary.active),
+            "fused_rope_ready": bool(rotary is not None and rotary.ready),
+            "fused_rope_experimental": True,
+            "fused_rope_metrics": rotary.metrics() if rotary is not None else None,
+        }
 
     @property
     def model(self) -> Any:
@@ -362,6 +558,14 @@ class BaseRunner:
 
     def unload_model(self) -> None:
         """Free model from GPU memory."""
+        self._prepare_fused_rope_unload()
+        self._detach_fused_rope_outer()
+        if self._split_cfg_patch is not None:
+            self._split_cfg_patch.disable()
+            self._split_cfg_patch = None
+        if self._fused_rope_patch is not None:
+            self._fused_rope_patch.disable()
+            self._fused_rope_patch = None
         if self._decode_postprocess_executor is not None:
             self._decode_postprocess_executor.shutdown(wait=True)
             self._decode_postprocess_executor = None
@@ -405,28 +609,6 @@ class BaseRunner:
         def _snapshot_metrics() -> dict[str, float]:
             metrics = getattr(model, "_omnivoice_last_generation_metrics", None) or {}
             return {key: float(value) for key, value in metrics.items()}
-
-        def _decode_tokens_to_numpy(tokens: Any) -> np.ndarray:
-            tokenizer_device = model.audio_tokenizer.device
-            if isinstance(tokens, list):
-                chunk_audios = [
-                    model.audio_tokenizer.decode(t.to(tokenizer_device).unsqueeze(0))
-                    .audio_values[0]
-                    .detach()
-                    .cpu()
-                    .numpy()
-                    for t in tokens
-                ]
-                return _ensure_audio_batch(
-                    cross_fade_chunks(chunk_audios, model.sampling_rate)
-                )
-            return _ensure_audio_batch(
-                model.audio_tokenizer.decode(tokens.to(tokenizer_device).unsqueeze(0))
-                .audio_values[0]
-                .detach()
-                .cpu()
-                .numpy()
-            )
 
         def _post_process_audio_array(
             generated_audio: np.ndarray,
@@ -527,10 +709,15 @@ class BaseRunner:
                     results[idx] = res
 
             decode_started = time.perf_counter()
-            decoded_audios = []
             for index in range(full_task.batch_size):
                 assert results[index] is not None, f"Result {index} was not generated"
-                decoded_audios.append(_decode_tokens_to_numpy(results[index]))
+            decoded_audios = _decode_audio_token_batch(
+                results,
+                audio_tokenizer=model.audio_tokenizer,
+                sampling_rate=model.sampling_rate,
+                cross_fade_chunks=cross_fade_chunks,
+                max_batch_size=self.audio_decode_batch_size,
+            )
             audio_decode_ms = (time.perf_counter() - decode_started) * 1000.0
             _record_metric("audio_decode_ms", audio_decode_ms)
 
@@ -552,9 +739,7 @@ class BaseRunner:
                     _post_process_audio_array(audio, rms, gen_config)
                     for audio, rms in decode_inputs
                 ]
-            post_process_audio_ms = (
-                time.perf_counter() - postprocess_started
-            ) * 1000.0
+            post_process_audio_ms = (time.perf_counter() - postprocess_started) * 1000.0
             _record_metric("post_process_audio_ms", post_process_audio_ms)
             _record_metric(
                 "decode_postprocess_ms",
@@ -577,6 +762,7 @@ class BaseRunner:
                     self._last_generation_metrics = dict(metrics)
 
         if original_prepare is not None:
+
             def wrapped_prepare(*args: Any, **kwargs: Any) -> Any:
                 started = time.perf_counter()
                 try:
@@ -590,6 +776,7 @@ class BaseRunner:
             model._prepare_inference_inputs = wrapped_prepare
 
         if original_iterative is not None:
+
             def wrapped_iterative(*args: Any, **kwargs: Any) -> Any:
                 started = time.perf_counter()
                 try:
@@ -603,6 +790,7 @@ class BaseRunner:
             model._generate_iterative = wrapped_iterative
 
         if original_chunked is not None:
+
             def wrapped_chunked(*args: Any, **kwargs: Any) -> Any:
                 started = time.perf_counter()
                 try:
@@ -616,6 +804,7 @@ class BaseRunner:
             model._generate_chunked = wrapped_chunked
 
         if original_decode is not None:
+
             def wrapped_decode(*args: Any, **kwargs: Any) -> Any:
                 started = time.perf_counter()
                 try:

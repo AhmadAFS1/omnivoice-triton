@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -16,8 +18,17 @@ import soundfile as sf
 import torch
 from fastapi.testclient import TestClient
 
-from omnivoice_triton.cli.api_server import create_app
-from omnivoice_triton.serving import WorkerLifecycleReporter
+from omnivoice_triton.cli.api_server import build_parser, create_app, main
+from omnivoice_triton.models.graph_memory import GraphMemoryAdmissionError
+from omnivoice_triton.serving import QueueFullError, WorkerLifecycleReporter
+
+
+def test_new_inference_options_preserve_legacy_positional_save_dir():
+    marker = object()
+    bound = inspect.signature(create_app).bind_partial(*([None] * 18), marker)
+    assert bound.arguments["save_dir"] is marker
+    assert "cuda_graph_capture_after_calls" not in bound.arguments
+    assert "fused_rope" not in bound.arguments
 
 
 @pytest.fixture(autouse=True)
@@ -80,6 +91,7 @@ class _FakeModel:
         self.calls: list[dict[str, Any]] = []
         self.prompt_calls: list[dict[str, Any]] = []
         self.prompt_threads: list[str] = []
+        self.prompt_grad_modes: list[tuple[bool, bool]] = []
         self.prompt_error: BaseException | None = None
         self.generate_error: BaseException | None = None
         self.forward = _FakeGraphForward()
@@ -131,6 +143,9 @@ class _FakeModel:
         }
         self.prompt_calls.append(call)
         self.prompt_threads.append(threading.current_thread().name)
+        self.prompt_grad_modes.append(
+            (torch.is_grad_enabled(), torch.is_inference_mode_enabled())
+        )
         if self.prompt_error is not None:
             raise self.prompt_error
         return SimpleNamespace(
@@ -235,6 +250,7 @@ def test_health_and_languages(tmp_path: Path) -> None:
         enable_sage_attention=True,
         full_triton_patch=True,
         decode_postprocess_workers=3,
+        audio_decode_batch_size=8,
         prewarm_clone_batch_sizes=(2, 4),
         prewarm_clone_sequence_lengths=(163,),
     )
@@ -251,8 +267,11 @@ def test_health_and_languages(tmp_path: Path) -> None:
         assert payload["asr_loaded"] is True
         assert payload["sage_attention"] is True
         assert payload["full_triton_patch"] is True
+        assert payload["fused_rope"] is False
         assert payload["decode_postprocess_workers"] == 3
+        assert payload["audio_decode_batch_size"] == 8
         assert payload["max_cuda_graphs"] == 8
+        assert payload["max_cuda_graph_row_tokens"] == 0
         assert payload["batch_collect_ms"] == 10.0
         assert payload["max_batch_requests"] == 32
         assert payload["registered_clone_prompt_count"] == 0
@@ -300,8 +319,194 @@ def test_health_and_languages(tmp_path: Path) -> None:
     assert created[0].kwargs["enable_sage_attention"] is True
     assert created[0].kwargs["patch_range"] is None
     assert created[0].kwargs["decode_postprocess_workers"] == 3
+    assert created[0].kwargs["audio_decode_batch_size"] == 8
     assert created[0].kwargs["max_cuda_graphs"] == 8
+    assert "max_cuda_graph_row_tokens" not in created[0].kwargs
+    assert "fused_rope" not in created[0].kwargs
     assert created[0].prewarmed_shapes == [[4, 8, 163], [8, 8, 163]]
+
+
+@pytest.mark.parametrize("runner_name", ["triton", "hybrid"])
+def test_fused_rope_is_opt_in_and_reports_actual_runner_state(
+    tmp_path: Path, monkeypatch, runner_name: str
+) -> None:
+    parser = build_parser()
+    assert parser.parse_args([]).fused_rope is False
+    assert parser.parse_args(["--fused-rope"]).fused_rope is True
+    actual = {
+        "fused_rope_requested": True,
+        "fused_rope_enabled": False,
+        "fused_rope_ready": False,
+        "fused_rope_experimental": True,
+        "fused_rope_metrics": {"reason": "fake runner has no CUDA kernel"},
+    }
+    monkeypatch.setattr(
+        _FakeRunner,
+        "get_inference_optimization_metrics",
+        lambda self: dict(actual),
+        raising=False,
+    )
+    created: list[_FakeRunner] = []
+
+    def factory(name: str, **kwargs: Any) -> _FakeRunner:
+        runner = _FakeRunner(name, **kwargs)
+        created.append(runner)
+        return runner
+
+    app = create_app(
+        model_checkpoint="fake/omnivoice",
+        runner_name=runner_name,
+        device="cuda:0",
+        dtype="fp16",
+        disable_unused_kv_cache=True,
+        fused_rope=True,
+        runner_factory=factory,
+        save_dir=str(tmp_path),
+        load_asr=False,
+        start_worker_callback=False,
+    )
+    with TestClient(app) as client:
+        payload = client.get("/health").json()
+        assert payload["fused_rope"] is True  # Requested configuration.
+        assert payload["inference_optimizations"] == actual
+    assert created[0].kwargs["fused_rope"] is True
+    assert created[0].kwargs["disable_unused_kv_cache"] is True
+    assert created[0].prewarmed_shapes == []
+
+
+@pytest.mark.parametrize(
+    ("override", "error"),
+    [
+        ({"runner_name": "base"}, "triton or hybrid"),
+        ({"runner_name": "faster"}, "triton or hybrid"),
+        ({"device": "cpu"}, "CUDA and dtype fp16"),
+        ({"device": "mps"}, "CUDA and dtype fp16"),
+        ({"dtype": "bf16"}, "CUDA and dtype fp16"),
+        ({"dtype": "fp32"}, "CUDA and dtype fp16"),
+        ({"disable_unused_kv_cache": False}, "disable-unused-kv-cache"),
+        ({"full_triton_patch": True}, "full-triton-patch"),
+        ({"enable_sage_attention": True}, "sage-attention"),
+        ({"prewarm_clone_batch_sizes": (1,)}, "clone graph prewarm"),
+        ({"prewarm_clone_sequence_lengths": (128,)}, "clone graph prewarm"),
+        (
+            {
+                "prewarm_clone_batch_sizes": (1,),
+                "prewarm_clone_sequence_lengths": (128,),
+            },
+            "clone graph prewarm",
+        ),
+    ],
+)
+def test_fused_rope_rejects_unsupported_profiles_before_cuda(
+    monkeypatch, override: dict[str, Any], error: str
+) -> None:
+    monkeypatch.setattr(
+        "omnivoice_triton.cli.api_server.require_cuda_available",
+        lambda: pytest.fail("Invalid fused RoPE profile reached CUDA preflight"),
+    )
+    options: dict[str, Any] = {
+        "runner_name": "hybrid",
+        "device": "cuda",
+        "dtype": "fp16",
+        "disable_unused_kv_cache": True,
+        "fused_rope": True,
+    }
+    options.update(override)
+    with pytest.raises(ValueError, match=error):
+        create_app(**options)
+
+
+def test_fused_rope_cli_forwards_explicit_request(monkeypatch) -> None:
+    created: list[dict[str, Any]] = []
+    served: list[Any] = []
+    app = object()
+
+    def fake_create_app(**kwargs: Any) -> Any:
+        created.append(kwargs)
+        return app
+
+    monkeypatch.setattr("omnivoice_triton.cli.api_server.create_app", fake_create_app)
+    monkeypatch.setattr(
+        "omnivoice_triton.cli.api_server.uvicorn.run",
+        lambda value, **kwargs: served.append(value),
+    )
+    main(["--fused-rope", "--disable-unused-kv-cache", "--device", "cuda"])
+    assert created[0]["fused_rope"] is True
+    assert created[0]["disable_unused_kv_cache"] is True
+    assert created[0]["prewarm_clone_batch_sizes"] == ()
+    assert created[0]["prewarm_clone_sequence_lengths"] == ()
+    assert served == [app]
+
+
+def test_audio_decode_batch_size_defaults_to_serial_and_validates() -> None:
+    parser = build_parser()
+    assert parser.parse_args([]).audio_decode_batch_size == 1
+    assert (
+        parser.parse_args(["--audio-decode-batch-size", "8"]).audio_decode_batch_size
+        == 8
+    )
+    with pytest.raises(ValueError, match="audio_decode_batch_size"):
+        create_app(audio_decode_batch_size=0)
+
+
+def test_graph_memory_budget_is_opt_in_and_forwarded(tmp_path: Path) -> None:
+    parser = build_parser()
+    assert parser.parse_args([]).max_cuda_graph_row_tokens == 0
+    assert (
+        parser.parse_args(
+            ["--max-cuda-graph-row-tokens", "16384"]
+        ).max_cuda_graph_row_tokens
+        == 16384
+    )
+    created: list[_FakeRunner] = []
+    app = _make_app(tmp_path, created, max_cuda_graph_row_tokens=16384)
+    with TestClient(app) as client:
+        assert client.get("/health").json()["max_cuda_graph_row_tokens"] == 16384
+    assert created[0].kwargs["max_cuda_graph_row_tokens"] == 16384
+
+
+def test_deferred_graph_capture_is_opt_in_and_forwarded(tmp_path: Path) -> None:
+    parser = build_parser()
+    assert parser.parse_args([]).cuda_graph_capture_after_calls == 0
+    assert (
+        parser.parse_args(
+            ["--cuda-graph-capture-after-calls", "16"]
+        ).cuda_graph_capture_after_calls
+        == 16
+    )
+    created: list[_FakeRunner] = []
+    app = _make_app(
+        tmp_path,
+        created,
+        max_cuda_graph_row_tokens=16384,
+        cuda_graph_capture_after_calls=16,
+    )
+    with TestClient(app) as client:
+        assert client.get("/health").json()["cuda_graph_capture_after_calls"] == 16
+    assert created[0].kwargs["cuda_graph_capture_after_calls"] == 16
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, True, "16"])
+def test_deferred_graph_capture_rejects_invalid_values(value: Any) -> None:
+    with pytest.raises(ValueError, match="cuda_graph_capture_after_calls"):
+        create_app(cuda_graph_capture_after_calls=value)
+
+
+def test_deferred_graph_capture_requires_memory_policy() -> None:
+    with pytest.raises(ValueError, match="requires faster/hybrid"):
+        create_app(cuda_graph_capture_after_calls=16)
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, True, "16384"])
+def test_graph_memory_budget_rejects_invalid_values(value: Any) -> None:
+    with pytest.raises(ValueError, match="max_cuda_graph_row_tokens"):
+        create_app(max_cuda_graph_row_tokens=value)
+
+
+@pytest.mark.parametrize("name", ["base", "triton"])
+def test_graph_memory_budget_rejects_unsupported_runners(name: str) -> None:
+    with pytest.raises(ValueError, match="only supported for faster/hybrid"):
+        create_app(runner_name=name, max_cuda_graph_row_tokens=16384)
 
 
 def test_worker_drain_rejects_new_generate_requests(tmp_path: Path) -> None:
@@ -929,6 +1134,100 @@ def test_generate_batches_concurrent_requests(tmp_path: Path) -> None:
     assert sorted(flattened) == sorted(texts)
 
 
+def test_waiting_generations_do_not_starve_health_or_hide_queue(
+    tmp_path: Path,
+) -> None:
+    """More than AnyIO's default 40 waiters remain visible and health stays usable."""
+    created: list[_FakeRunner] = []
+    app = _make_app(
+        tmp_path,
+        created,
+        load_asr=False,
+        batch_collect_ms=0,
+        max_pending_requests=64,
+        max_batch_requests=1,
+    )
+    entered, release = threading.Event(), threading.Event()
+    request_count = 48
+
+    with TestClient(app) as client:
+        original_generate = created[0].model.generate
+
+        def blocked_generate(**kwargs):
+            entered.set()
+            assert release.wait(10)
+            return original_generate(**kwargs)
+
+        created[0].model.generate = blocked_generate
+        with ThreadPoolExecutor(max_workers=request_count + 1) as executor:
+            responses = [
+                executor.submit(client.post, "/generate", **_design_request())
+                for _ in range(request_count)
+            ]
+            try:
+                assert entered.wait(3)
+                deadline = time.monotonic() + 5
+                while (
+                    app.state.batcher.queue_snapshot()["pending_requests"]
+                    < request_count - 1
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
+                assert (
+                    app.state.batcher.queue_snapshot()["pending_requests"]
+                    == request_count - 1
+                )
+                health = executor.submit(client.get, "/health").result(timeout=2)
+                assert health.status_code == 200
+                assert health.json()["worker"]["active_requests"] == request_count
+                assert health.json()["batcher_queue"]["pending_requests"] == 47
+            finally:
+                release.set()
+            assert all(f.result(timeout=5).status_code == 200 for f in responses)
+
+
+def test_cold_prompt_waits_use_separate_bounded_cpu_limiter(tmp_path: Path) -> None:
+    """Waiting for prompt creation must leave the control-route pool available."""
+    created: list[_FakeRunner] = []
+    app = _make_app(tmp_path, created, load_asr=False)
+    entered, release = threading.Event(), threading.Event()
+
+    def blocker():
+        entered.set()
+        assert release.wait(10)
+
+    def upload(client):
+        return client.post(
+            "/generate",
+            data={"mode": "clone", "text": "Hello.", "ref_text": "Reference."},
+            files={"ref_audio": ("ref.wav", _fake_wav_bytes(), "audio/wav")},
+        )
+
+    with TestClient(app) as client:
+        count = int(app.state.prompt_prepare_limiter.total_tokens) + 2
+        with ThreadPoolExecutor(max_workers=count + 2) as executor:
+            blocked = executor.submit(
+                app.state.batcher.run_on_gpu_thread, blocker, name="blocker"
+            )
+            assert entered.wait(3)
+            responses = [executor.submit(upload, client) for _ in range(count)]
+            try:
+                deadline = time.monotonic() + 5
+                while (
+                    app.state.prompt_prepare_limiter.borrowed_tokens < count - 2
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
+                assert app.state.prompt_prepare_limiter.borrowed_tokens == count - 2
+                health = executor.submit(client.get, "/health").result(timeout=2)
+                assert health.status_code == 200
+                assert health.json()["batcher_queue"]["pending_gpu_tasks"] == 1
+            finally:
+                release.set()
+            blocked.result(timeout=3)
+            assert all(f.result(timeout=5).status_code == 200 for f in responses)
+
+
 def test_generate_uses_batch_buckets(tmp_path: Path) -> None:
     created: list[_FakeRunner] = []
     app = _make_app(
@@ -1179,6 +1478,45 @@ def test_clone_prompt_encoding_runs_on_the_batcher_thread(tmp_path: Path) -> Non
     assert warm.status_code == 200
     assert upload.status_code == 200
     assert created[0].model.prompt_threads == ["omnivoice-batcher"] * 3
+    assert created[0].model.prompt_grad_modes == [(False, True)] * 3
+
+
+def test_generate_queue_overload_is_429_and_health_remains_ok(
+    tmp_path: Path, monkeypatch
+) -> None:
+    created: list[_FakeRunner] = []
+    app = _make_app(tmp_path, created, load_asr=False)
+    with TestClient(app) as client:
+
+        async def full(request):
+            raise QueueFullError("Generation queue is full.")
+
+        monkeypatch.setattr(app.state.batcher, "submit_async", full)
+        response = client.post("/generate", **_design_request())
+        assert response.status_code == 429
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["batcher_queue"]["pending_requests"] == 0
+        assert health.json()["worker"]["active_requests"] == 0
+
+
+def test_graph_memory_admission_rejection_keeps_worker_healthy(tmp_path: Path) -> None:
+    created: list[_FakeRunner] = []
+    app = _make_app(tmp_path, created, load_asr=False, start_worker_callback=False)
+    with TestClient(app) as client:
+        created[0].model.generate_error = GraphMemoryAdmissionError(
+            "Estimated output workspace unavailable for graph hit"
+        )
+        failed = client.post("/generate", **_design_request())
+        assert failed.status_code == 503
+        assert "Estimated output workspace" in failed.json()["detail"]
+        assert failed.headers["retry-after"] == "1"
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["cuda_fault"] is None
+        assert health.json()["worker"]["active_requests"] == 0
+        created[0].model.generate_error = None
+        assert client.post("/generate", **_design_request()).status_code == 200
 
 
 def test_cuda_fault_in_batch_marks_worker_dead(tmp_path: Path) -> None:
@@ -1280,3 +1618,366 @@ def test_failed_requests_clear_cuda_graphs_only_on_the_batcher_thread(
 
     assert model.forward.clear_threads
     assert set(model.forward.clear_threads) == {"omnivoice-batcher"}
+
+
+@pytest.mark.parametrize(
+    "bad_audio",
+    [
+        np.array([], dtype=np.float32),
+        [],
+        np.array([0.1, np.nan], dtype=np.float32),
+        np.array([0.1, np.inf], dtype=np.float32),
+        np.array([0.1, -np.inf], dtype=np.float32),
+        np.zeros(2400, dtype=np.float32),
+    ],
+    ids=["empty-array", "empty-list", "nan", "positive-inf", "negative-inf", "zeros"],
+)
+def test_invalid_generated_audio_is_never_successful_or_cached(tmp_path, bad_audio):
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False, response_cache_max_bytes=1000000)
+    app.state.save_dir = None
+    with TestClient(app) as client:
+        model = created[0].model
+        original_generate = model.generate
+        calls = []
+
+        def invalid_generate(**kwargs):
+            calls.append(kwargs)
+            return [bad_audio for _ in kwargs["text"]]
+
+        model.generate = invalid_generate
+        for _ in range(2):
+            failed = client.post("/generate", **_design_request())
+            assert failed.status_code == 500
+            assert "Model returned" in failed.json()["detail"]
+        assert len(calls) == 2
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["cuda_fault"] is None
+        assert health.json()["response_cache"]["entries"] == 0
+        model.generate = original_generate
+        valid = client.post("/generate", **_design_request())
+        assert valid.status_code == 200
+        assert len(valid.content) > 44
+        assert client.get("/health").json()["response_cache"]["entries"] == 1
+
+
+def test_invalid_sentence_cannot_be_hidden_by_inserted_silence(tmp_path):
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False)
+    with TestClient(app) as client:
+        created[0].model.generate = lambda **kwargs: [
+            np.array([], dtype=np.float32)
+            if text.startswith("Goodbye")
+            else np.full(2400, 0.1, dtype=np.float32)
+            for text in kwargs["text"]
+        ]
+        failed = client.post(
+            "/generate",
+            data={"mode": "auto", "text": "Hello. Goodbye.", "insert_pauses": "true"},
+        )
+        assert failed.status_code == 500
+        assert "empty audio" in failed.json()["detail"]
+        assert client.get("/health").status_code == 200
+        assert not list(tmp_path.glob("*.wav"))
+
+
+def test_complete_response_cache_preserves_bytes_and_separates_settings(tmp_path):
+    created = []
+    app = _make_app(
+        tmp_path,
+        created,
+        load_asr=False,
+        response_cache_max_bytes=1000000,
+        response_cache_max_inflight_keys=1200,
+        response_cache_max_waiters=6000,
+    )
+    app.state.save_dir = None
+    with TestClient(app) as client:
+        limits = client.get("/health").json()["response_cache"]
+        assert limits["max_inflight_keys"] == 1200
+        assert limits["max_waiters"] == 6000
+        request = _design_request()
+        first = client.post("/generate", **request)
+        hit = client.post("/generate", **request)
+        assert first.status_code == hit.status_code == 200
+        assert first.content == hit.content
+        assert first.headers["x-omnivoice-response-source"] == "generated"
+        assert hit.headers["x-omnivoice-response-source"] == "cache"
+        assert (
+            first.headers["x-omnivoice-request-id"]
+            != hit.headers["x-omnivoice-request-id"]
+        )
+        assert hit.headers["x-omnivoice-inference-executed"] == "false"
+        assert float(hit.headers["x-omnivoice-batch-exec-ms"]) == 0
+        for field, value in [("language", "es"), ("num_step", "8"), ("speed", "1.1")]:
+            changed = dict(request["data"])
+            changed[field] = value
+            response = client.post("/generate", data=changed)
+            assert response.status_code == 200
+            assert response.headers["x-omnivoice-response-source"] == "generated"
+        assert len(created[0].model.calls) == 4
+        app.state.worker_runtime.request_drain()
+        assert client.post("/generate", **request).status_code == 503
+
+
+def test_complete_response_cache_does_not_hide_evicted_prompt(tmp_path):
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False, response_cache_max_bytes=1000000)
+    app.state.save_dir = None
+    with TestClient(app) as client:
+        prompt = client.post(
+            "/clone-prompts",
+            files={"ref_audio": ("ref.wav", _fake_wav_bytes(), "audio/wav")},
+            data={"ref_text": "Reference."},
+        ).json()["prompt_id"]
+        data = {
+            "mode": "clone",
+            "text": "Hello.",
+            "language": "en",
+            "prompt_id": prompt,
+        }
+        assert client.post("/generate", data=data).status_code == 200
+        assert (
+            client.post("/generate", data=data).headers["x-omnivoice-response-source"]
+            == "cache"
+        )
+        with app.state.registered_clone_prompts._lock:
+            app.state.registered_clone_prompts._entries.clear()
+        assert client.post("/generate", data=data).status_code == 404
+
+
+def test_complete_response_cache_bypasses_server_side_save(tmp_path):
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False, response_cache_max_bytes=1000000)
+    with TestClient(app) as client:
+        for _ in range(2):
+            assert client.post("/generate", **_design_request()).status_code == 200
+        assert len(created[0].model.calls) == 2
+        assert len(list(tmp_path.glob("*.wav"))) == 2
+
+
+def test_shared_http_requests_run_inference_once(tmp_path):
+    created = []
+    app = _make_app(
+        tmp_path,
+        created,
+        load_asr=False,
+        response_cache_max_bytes=1000000,
+        model_generate_delay_s=0.1,
+    )
+    app.state.save_dir = None
+    with TestClient(app) as client:
+        with ThreadPoolExecutor(max_workers=48) as pool:
+            responses = list(
+                pool.map(
+                    lambda _: client.post("/generate", **_design_request()), range(48)
+                )
+            )
+        assert all(r.status_code == 200 for r in responses)
+        assert len(created[0].model.calls) == 1
+        assert len({r.content for r in responses}) == 1
+        assert len({r.headers["x-omnivoice-request-id"] for r in responses}) == 48
+        assert len({r.headers["x-omnivoice-origin-request-id"] for r in responses}) == 1
+        assert (
+            sum(
+                r.headers["x-omnivoice-inference-executed"] == "true" for r in responses
+            )
+            == 1
+        )
+
+
+def test_generate_without_lifespan_keeps_not_ready_503(tmp_path):
+    app = _make_app(tmp_path, [], load_asr=False)
+    client = TestClient(app)
+    try:
+        assert client.post("/generate", **_design_request()).status_code == 503
+    finally:
+        client.close()
+
+
+def test_shutdown_retains_model_when_abandoned_gpu_owner_is_still_running(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("LINGUA_WORKER_DRAIN_TIMEOUT_SECONDS", "0.03")
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False)
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_gpu_task():
+        entered.set()
+        assert release.wait(timeout=5)
+
+    async def exercise():
+        lifespan = app.router.lifespan_context(app)
+        await lifespan.__aenter__()
+        batcher = app.state.batcher
+        waiter = asyncio.create_task(
+            asyncio.to_thread(
+                batcher.run_on_gpu_thread, blocked_gpu_task, name="abandoned-gpu"
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            # No live HTTP request remains, but CUDA ownership has not ended.
+            assert app.state.worker_runtime.wait_for_idle(0)
+            with pytest.raises(RuntimeError, match="model resources retained"):
+                await lifespan.__aexit__(None, None, None)
+            assert not created[0].unloaded
+            assert app.state.runner is created[0]
+            assert app.state.batcher is batcher
+        finally:
+            release.set()
+            assert await asyncio.to_thread(batcher.close, timeout_s=2)
+
+    asyncio.run(exercise())
+
+
+def test_nonfinite_voice_controls_are_rejected_before_gpu_admission(tmp_path):
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False, response_cache_max_bytes=1000000)
+    app.state.save_dir = None
+    fields = [
+        "guidance_scale",
+        "t_shift",
+        "layer_penalty_factor",
+        "position_temperature",
+        "class_temperature",
+        "speed",
+        "duration",
+    ]
+    with TestClient(app) as client:
+        for field in fields:
+            for invalid in ["NaN", "Infinity", "-Infinity"]:
+                data = {**_design_request()["data"], field: invalid}
+                response = client.post("/generate", data=data)
+                assert response.status_code == 400, (field, invalid, response.text)
+                assert "finite" in response.json()["detail"]
+        assert not created[0].model.calls
+        assert client.get("/healthz").status_code == 200
+        assert client.post("/generate", **_design_request()).status_code == 200
+        assert len(created[0].model.calls) == 1
+
+
+def test_clone_registration_coalesces_encoding_and_keeps_health_responsive(tmp_path):
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False, max_pending_gpu_tasks=1)
+    entered, release = threading.Event(), threading.Event()
+    with TestClient(app) as client:
+        model = created[0].model
+        original = model.create_voice_clone_prompt
+
+        def blocked_encoder(**kwargs):
+            entered.set()
+            assert release.wait(timeout=5)
+            return original(**kwargs)
+
+        model.create_voice_clone_prompt = blocked_encoder
+
+        def register(_):
+            return client.post(
+                "/clone-prompts",
+                data={"ref_text": "One shared reference."},
+                files={"ref_audio": ("voice.wav", _fake_wav_bytes(), "audio/wav")},
+            )
+
+        with ThreadPoolExecutor(max_workers=48) as pool:
+            futures = [pool.submit(register, n) for n in range(48)]
+            try:
+                assert entered.wait(timeout=2)
+                assert client.get("/healthz").status_code == 200
+            finally:
+                release.set()
+            responses = [future.result(timeout=5) for future in futures]
+        assert all(r.status_code == 200 for r in responses)
+        assert len({r.json()["prompt_id"] for r in responses}) == 1
+        assert len({r.json()["request_id"] for r in responses}) == 48
+        assert len(model.prompt_calls) == 1
+        assert model.prompt_threads == ["omnivoice-batcher"]
+
+
+def test_clone_registration_reuses_preparation_and_cleans_evicted_identity(tmp_path):
+    created = []
+    app = _make_app(
+        tmp_path, created, load_asr=False, registered_clone_prompt_store_size=1
+    )
+    with TestClient(app) as client:
+
+        def register(text, preprocess="true", audio=None):
+            response = client.post(
+                "/clone-prompts",
+                data={"ref_text": text, "preprocess_prompt": preprocess},
+                files={
+                    "ref_audio": ("voice.wav", audio or _fake_wav_bytes(), "audio/wav")
+                },
+            )
+            assert response.status_code == 200
+            return response.json()["prompt_id"]
+
+        first = register("First transcript.")
+        assert register("First transcript.") == first
+        second = register("Second transcript.")
+        replacement = register("First transcript.")
+        assert len({first, second, replacement}) == 3
+        # Only the registry entry expired; its prepared CPU tokens remain valid.
+        assert len(created[0].model.prompt_calls) == 2
+        assert app.state.registered_clone_prompts.get(first) is None
+        assert app.state.registered_clone_prompts.get(second) is None
+        assert app.state.registered_clone_prompts.get(replacement) is not None
+        changed_preprocess = register("First transcript.", "false")
+        assert changed_preprocess != replacement
+        assert len(created[0].model.prompt_calls) == 3
+        changed_audio = _fake_wav_bytes()[:-2] + b"\x01\x00"
+        assert (
+            register("First transcript.", "false", changed_audio) != changed_preprocess
+        )
+        assert len(created[0].model.prompt_calls) == 4
+        store = app.state.registered_clone_prompts
+        assert len(store) == len(store._reference_ids) == len(store._id_references) == 1
+
+
+def test_clone_registration_preparation_cache_can_be_disabled(tmp_path):
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False, clone_prompt_cache_size=0)
+    with TestClient(app) as client:
+        responses = [
+            client.post(
+                "/clone-prompts",
+                data={"ref_text": "Uncached reference."},
+                files={"ref_audio": ("voice.wav", _fake_wav_bytes(), "audio/wav")},
+            )
+            for _ in range(2)
+        ]
+        assert all(r.status_code == 200 for r in responses)
+        assert responses[0].json()["prompt_id"] != responses[1].json()["prompt_id"]
+        assert all(r.json()["cache_source"] == "disabled" for r in responses)
+        assert len(created[0].model.prompt_calls) == 2
+
+
+def test_clone_registration_reuses_warmed_prompt_and_recovers_from_prepare_error(
+    tmp_path,
+):
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False)
+    with TestClient(app) as client:
+        model = created[0].model
+        model.prompt_error = ValueError("Invalid reference audio")
+        data = {"ref_text": "Prepared reference."}
+        upload = {"ref_audio": ("voice.wav", _fake_wav_bytes(), "audio/wav")}
+        assert client.post("/clone-prompts", data=data, files=upload).status_code == 400
+        assert len(app.state.registered_clone_prompts) == 0
+        model.prompt_error = None
+        warm = client.post(
+            "/cache/warm?wait=true", data={"mode": "clone", **data}, files=upload
+        )
+        assert warm.status_code == 200
+        before = len(model.prompt_calls)
+        registered = client.post("/clone-prompts", data=data, files=upload)
+        assert registered.status_code == 200
+        assert registered.json()["cache_source"] == "prepared_hit"
+        assert len(model.prompt_calls) == before
+        assert not app.state.clone_prompt_cache._inflight
+        assert not app.state.registered_clone_prompts._registration_events

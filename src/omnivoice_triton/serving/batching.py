@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import hashlib
 import logging
@@ -17,6 +18,7 @@ import torch
 from omnivoice import OmniVoiceGenerationConfig
 
 from omnivoice_triton.models.faster_runner import CudaGraphCaptureError
+from omnivoice_triton.models.graph_memory import GraphMemoryAdmissionError
 from omnivoice_triton.serving.gpu_metrics import BatchGpuMetrics, GPUMetricsMonitor
 
 logger = logging.getLogger(__name__)
@@ -26,6 +28,10 @@ T = TypeVar("T")
 
 class CudaFaultError(RuntimeError):
     """The process's CUDA context failed; the worker refuses work until restarted."""
+
+
+class QueueFullError(RuntimeError):
+    """The bounded GPU queue cannot accept more work right now."""
 
 
 def _exception_chain(exc: BaseException) -> Iterator[BaseException]:
@@ -252,6 +258,8 @@ class GenerationBatcher:
         batch_bucket_sizes: tuple[int, ...] | None = None,
         gpu_metrics_monitor: GPUMetricsMonitor | None = None,
         on_cuda_fault: Callable[[str], None] | None = None,
+        max_pending_requests: int = 64,
+        max_pending_gpu_tasks: int = 16,
     ) -> None:
         self._model = model
         self.collect_ms = max(0.0, collect_ms)
@@ -264,6 +272,8 @@ class GenerationBatcher:
         )
         self._gpu_metrics_monitor = gpu_metrics_monitor
         self._on_cuda_fault = on_cuda_fault
+        self.max_pending_requests = max(1, max_pending_requests)
+        self.max_pending_gpu_tasks = max(1, max_pending_gpu_tasks)
 
         self._condition = threading.Condition()
         self._pending: deque[PendingGeneration] = deque()
@@ -286,12 +296,37 @@ class GenerationBatcher:
 
     def submit(self, request: PendingGeneration) -> BatchedGenerationResult:
         """Queue a request and block until its merged batch finishes."""
+        return self._enqueue(request).result()
+
+    async def submit_async(self, request: PendingGeneration) -> BatchedGenerationResult:
+        """Wait for a batch without occupying an HTTP worker thread.
+
+        Cancellation removes work that has not begun inference. Once selected, a
+        batch runs to completion on its CUDA owner thread; kernels are not preempted.
+        """
+        future = self._enqueue(request)
+        try:
+            return await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            with self._condition:
+                if future.cancel():
+                    self._pending = deque(
+                        item for item in self._pending if item is not request
+                    )
+                    self._condition.notify_all()
+            raise
+
+    def _enqueue(self, request: PendingGeneration) -> Future[BatchedGenerationResult]:
         with self._condition:
             self._raise_if_unavailable_locked()
+            if len(self._pending) >= self.max_pending_requests:
+                raise QueueFullError(
+                    "Generation queue is full; retry on available capacity."
+                )
             self._pending.append(request)
             self._condition.notify()
 
-        return request.future.result()
+        return request.future
 
     def run_on_gpu_thread(self, fn: Callable[[], T], *, name: str) -> T:
         """Run fn on the batcher thread between batches and return its result."""
@@ -300,13 +335,35 @@ class GenerationBatcher:
         task = _GpuTask(name=name, fn=fn)
         with self._condition:
             self._raise_if_unavailable_locked()
+            if len(self._tasks) >= self.max_pending_gpu_tasks:
+                raise QueueFullError("GPU preparation queue is full; retry later.")
             self._tasks.append(task)
             self._condition.notify()
 
         return task.future.result()
 
-    def close(self) -> None:
-        """Stop the worker and fail any queued requests."""
+    def queue_snapshot(self) -> dict[str, int | float]:
+        """Actual pending work, excluding the task or batch already executing."""
+        with self._condition:
+            return {
+                "pending_requests": len(self._pending),
+                "pending_gpu_tasks": len(self._tasks),
+                "max_pending_requests": self.max_pending_requests,
+                "max_pending_gpu_tasks": self.max_pending_gpu_tasks,
+                "oldest_pending_ms": (
+                    max(0.0, time.perf_counter() - self._pending[0].enqueued_at) * 1000
+                    if self._pending
+                    else 0.0
+                ),
+            }
+
+    def close(self, timeout_s: float = 5.0) -> bool:
+        """Stop admission, fail queued work, and report whether the owner exited.
+
+        A cancelled HTTP waiter can leave an already-running batch on this thread.
+        False means the live model must stay allocated until the owner finishes or
+        the supervisor restarts the process; cancelling a waiter cannot stop CUDA.
+        """
         with self._condition:
             self._closed = True
             pending = list(self._pending)
@@ -316,7 +373,8 @@ class GenerationBatcher:
             self._condition.notify_all()
 
         self._fail_queued(pending, tasks, RuntimeError("Server is shutting down."))
-        self._worker.join(timeout=5.0)
+        self._worker.join(timeout=max(0.0, timeout_s))
+        return not self._worker.is_alive()
 
     def _raise_if_unavailable_locked(self) -> None:
         if self._closed:
@@ -331,10 +389,10 @@ class GenerationBatcher:
         error: BaseException,
     ) -> None:
         for request in pending:
-            if not request.future.done():
+            if request.future.set_running_or_notify_cancel():
                 request.future.set_exception(error)
         for task in tasks:
-            if not task.future.done():
+            if task.future.set_running_or_notify_cancel():
                 task.future.set_exception(error)
 
     def _run(self) -> None:
@@ -354,6 +412,8 @@ class GenerationBatcher:
                     self._pending and self._last_ran_task
                 )
                 task = self._tasks.popleft() if run_task else None
+                if task is not None and not task.future.set_running_or_notify_cancel():
+                    continue
                 self._last_ran_task = task is not None
                 if task is None:
                     if self.collect_ms > 0:
@@ -373,7 +433,10 @@ class GenerationBatcher:
         try:
             result = task.fn()
         except Exception as exc:
-            if isinstance(exc, RuntimeError):
+            if isinstance(exc, GraphMemoryAdmissionError):
+                logger.info("GPU task memory admission declined name=%s", task.name)
+                _release_failure_frames(exc)
+            elif isinstance(exc, RuntimeError):
                 logger.exception("GPU task failed name=%s", task.name)
                 _release_failure_frames(exc)
                 if is_cuda_fault(exc):
@@ -407,6 +470,9 @@ class GenerationBatcher:
                 logger.exception("CUDA fault callback failed.")
 
     def _select_batch_locked(self) -> list[PendingGeneration]:
+        self._pending = deque(
+            request for request in self._pending if not request.future.cancelled()
+        )
         if not self._pending:
             return []
 
@@ -463,7 +529,13 @@ class GenerationBatcher:
             )
 
         self._pending = remaining
-        return selected
+        # Claim futures under the same lock as selection. A cancellation that wins
+        # this race is skipped; after this point CUDA work cannot be preempted.
+        return [
+            request
+            for request in selected
+            if request.future.set_running_or_notify_cancel()
+        ]
 
     def _apply_batch_buckets(
         self,
@@ -638,12 +710,11 @@ class GenerationBatcher:
                     )
                 )
         except Exception as exc:
+            admission_declined = isinstance(exc, GraphMemoryAdmissionError)
             try:
-                peak_vram_gb = (
-                    torch.cuda.max_memory_allocated() / 1024**3
-                    if torch.cuda.is_available()
-                    else 0.0
-                )
+                peak_vram_gb = None if admission_declined else 0.0
+                if not admission_declined and torch.cuda.is_available():
+                    peak_vram_gb = torch.cuda.max_memory_allocated() / 1024**3
                 if "batch_gpu_sampler" in locals() and batch_gpu_sampler is not None:
                     batch_gpu_sampler.stop(process_peak_vram_gb=peak_vram_gb)
             except Exception:  # pragma: no cover - metrics should not mask failures
@@ -651,13 +722,25 @@ class GenerationBatcher:
                     "Failed to stop GPU batch sampler after error.",
                     exc_info=True,
                 )
-            logger.exception(
-                "Batch execution failed lane=%s size=%d",
-                anchor.batch_key.lane,
-                len(batch),
-            )
+            if admission_declined:
+                logger.info(
+                    "Batch memory admission declined lane=%s size=%d",
+                    anchor.batch_key.lane,
+                    len(batch),
+                )
+            else:
+                logger.exception(
+                    "Batch execution failed lane=%s size=%d",
+                    anchor.batch_key.lane,
+                    len(batch),
+                )
             _release_failure_frames(exc)
-            if is_cuda_fault(exc):
+            if admission_declined:
+                # The policy already checked headroom and rejected before the
+                # next forward. Synchronizing/collecting here would turn normal
+                # backpressure into global CUDA cleanup on every declined batch.
+                pass
+            elif is_cuda_fault(exc):
                 self._mark_cuda_fault(_describe_fault(exc, "batch"))
             else:
                 _cleanup_cuda_after_gpu_failure(self._model, "failed batch")
