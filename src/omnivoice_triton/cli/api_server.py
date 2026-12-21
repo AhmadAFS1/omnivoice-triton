@@ -14,7 +14,9 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
+from copy import copy
 from dataclasses import replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -829,10 +831,24 @@ def _to_numpy(audio: Any) -> np.ndarray:
     return np.clip(waveform, -1.0, 1.0)
 
 
-def _to_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
+def _encode_audio(audio: np.ndarray, sample_rate: int, extension: str) -> bytes:
     buffer = io.BytesIO()
-    sf.write(buffer, audio, sample_rate, format="WAV", subtype="PCM_16")
+    sf.write(buffer, audio, sample_rate, format=extension.upper(), subtype="PCM_16")
     return buffer.getvalue()
+
+
+def _inaudible(audio: Any, sample_rate: int) -> bool:
+    """Less than 0.15 s of the audio is above -40 dBFS (10 ms windows)."""
+    try:
+        wave = _to_numpy(audio)
+    except HTTPException:
+        return True
+    window = max(1, sample_rate // 100)
+    count = wave.size // window
+    if count == 0:
+        return True
+    rms = np.sqrt(np.mean(wave[: count * window].reshape(count, window) ** 2, axis=1))
+    return float((rms > 0.01).sum()) * 0.01 < 0.15
 
 
 def _cleanup_cuda_after_failure(
@@ -1285,6 +1301,9 @@ def create_app(
     engine_config: EngineConfig | None = None,
 ) -> FastAPI:
     """Create the FastAPI app."""
+    silent_retries = int(os.environ.get("OMNIVOICE_RETRY_INAUDIBLE", "0"))
+    if silent_retries < 0:
+        raise ValueError("OMNIVOICE_RETRY_INAUDIBLE must be nonnegative.")
     if engine_name not in {"legacy", "continuous"}:
         raise ValueError("engine_name must be 'legacy' or 'continuous'.")
     if audio_decode_batch_size < 1:
@@ -2276,7 +2295,7 @@ def create_app(
                     "X-OmniVoice-Inference-Executed": str(
                         source == "generated"
                         and entry.status_code == 200
-                        and entry.media_type == "audio/wav"
+                        and entry.media_type in {"audio/wav", "audio/flac"}
                     ).lower(),
                 }
             )
@@ -2292,7 +2311,7 @@ def create_app(
     @app.post(
         "/generate",
         response_class=Response,
-        responses={200: {"content": {"audio/wav": {}}}},
+        responses={200: {"content": {"audio/wav": {}, "audio/flac": {}}}},
     )
     @_reuse_complete_responses
     async def generate(
@@ -2315,6 +2334,8 @@ def create_app(
         insert_pauses: bool = Form(False),
         postprocess_output: str | None = Form("true"),
         postprocess_mode: str | None = Form(None),
+        response_format: str | None = Form(None),
+        deadline_ms: float | None = Form(None, allow_inf_nan=False),
         ref_audio: UploadFile | None = File(None),
     ) -> Response:
         runner = app.state.runner
@@ -2324,6 +2345,9 @@ def create_app(
         if batcher is None:
             raise HTTPException(503, detail="Batcher is not ready yet.")
 
+        extension = (response_format or "wav").strip().lower()
+        if extension not in {"flac", "wav"}:
+            raise HTTPException(400, detail="response_format must be wav or flac.")
         text_value = _normalize_text(text)
         if text_value is None:
             raise HTTPException(400, detail="text is required.")
@@ -2436,6 +2460,8 @@ def create_app(
                 postprocess_output=postprocess_enabled,
             )
             setattr(gen_config, "postprocess_mode", postprocess_mode_value)
+            if deadline_ms is not None:
+                setattr(gen_config, "deadline_ms", min(max(deadline_ms, 0.0), 120000.0))
 
             voice_clone_prompt = None
             if mode == GenerateMode.clone:
@@ -2559,7 +2585,35 @@ def create_app(
                 ) * 1000.0
                 if not results:
                     pre_batch_ms = (time.perf_counter() - request_started_perf) * 1000.0
-                results.append(await batcher.submit_async(pending))
+                part = await batcher.submit_async(pending)
+                remaining = silent_retries
+                while silent_retries and await anyio.to_thread.run_sync(
+                    _inaudible,
+                    part.audio,
+                    app.state.sample_rate,
+                    limiter=app.state.request_cpu_limiter,
+                ):
+                    if not remaining:
+                        # A subthreshold but nonzero clip must never enter the cache.
+                        raise HTTPException(
+                            500, detail="Model returned inaudible audio."
+                        )
+                    remaining -= 1
+                    logger.warning(
+                        "Retrying inaudible audio for request %s", request_id
+                    )
+                    # Each attempt needs its own completion and queue timestamp.
+                    # Keep the original deadline for subsequent sentences.
+                    retry_config = copy(pending.generation_config)
+                    retry_config.deadline_ms = 0.0
+                    retry = replace(
+                        pending,
+                        generation_config=retry_config,
+                        enqueued_at=time.perf_counter(),
+                        future=Future(),
+                    )
+                    part = await batcher.submit_async(retry)
+                results.append(part)
 
             batch_result = results[0]
             if len(results) > 1:
@@ -2587,7 +2641,7 @@ def create_app(
 
             response_encode_started_perf = time.perf_counter()
 
-            def _encode_response() -> tuple[np.ndarray, int, bytes]:
+            def _encode_response() -> tuple[float, bytes]:
                 nonlocal saved_path
                 audio = _to_numpy(batch_result.audio)
                 sample_rate = int(
@@ -2602,18 +2656,21 @@ def create_app(
                     for result in results[1:]:
                         parts.extend((gap, _to_numpy(result.audio)))
                     audio = np.concatenate(parts)
-                wav_bytes = _to_wav_bytes(audio, sample_rate)
+                body = _encode_audio(audio, sample_rate, extension)
                 if app.state.save_dir is not None:
+                    # The optional server-side recording stays WAV in both modes.
                     saved_path = _save_output(
-                        wav_bytes=wav_bytes,
+                        wav_bytes=body
+                        if extension == "wav"
+                        else _encode_audio(audio, sample_rate, "wav"),
                         save_dir=app.state.save_dir,
                         mode=mode,
                         text=text_value,
                         request_id=request_id,
                     )
-                return audio, sample_rate, wav_bytes
+                return audio.shape[0] / sample_rate, body
 
-            audio, sample_rate, wav_bytes = await anyio.to_thread.run_sync(
+            audio_duration_s, body = await anyio.to_thread.run_sync(
                 _encode_response, limiter=app.state.request_cpu_limiter
             )
             response_encode_ms = (
@@ -2622,7 +2679,6 @@ def create_app(
 
             finished_at = _utc_now()
             latency_ms = (finished_at - started_at).total_seconds() * 1000.0
-            audio_duration_s = float(audio.shape[0]) / float(sample_rate)
             rtf = (
                 latency_ms / 1000.0 / audio_duration_s if audio_duration_s > 0 else None
             )
@@ -2631,7 +2687,7 @@ def create_app(
             generation_metrics = batch_result.generation_metrics
 
             headers = {
-                "Content-Disposition": 'inline; filename="omnivoice.wav"',
+                "Content-Disposition": f'inline; filename="omnivoice.{extension}"',
                 "X-OmniVoice-Request-Id": request_id,
                 "X-OmniVoice-Started-At": _iso_utc(started_at),
                 "X-OmniVoice-Finished-At": _iso_utc(finished_at),
@@ -2789,9 +2845,7 @@ def create_app(
             )
 
             return Response(
-                content=wav_bytes,
-                media_type="audio/wav",
-                headers=headers,
+                content=body, media_type=f"audio/{extension}", headers=headers
             )
         # A failed batch was cleaned up on the batcher thread; no CUDA calls here.
         except HTTPException:
@@ -2920,6 +2974,7 @@ def main(argv: list[str] | None = None) -> None:
 
     uvicorn.run(
         app,
+        timeout_keep_alive=int(os.environ.get("OMNIVOICE_KEEP_ALIVE", "5")),
         host=args.ip,
         port=args.port,
         root_path=args.root_path or "",

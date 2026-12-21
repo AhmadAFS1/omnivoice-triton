@@ -46,7 +46,7 @@ class CompleteResponse:
     def cacheable(self) -> bool:
         return (
             self.status_code == 200
-            and self.media_type == "audio/wav"
+            and self.media_type in {"audio/wav", "audio/flac"}
             and len(self.body) > 44
         )
 

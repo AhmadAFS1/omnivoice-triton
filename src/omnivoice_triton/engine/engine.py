@@ -15,6 +15,7 @@ while :meth:`has_work` is true.  ``submit`` is thread-safe.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -144,6 +145,7 @@ class _Active:
     store_offset: int
     enqueued_at: float
     admitted_at: float
+    deadline: float = 0.0
     step: int = 0
     active_sum: int = 0
     packed_sum: int = 0
@@ -154,6 +156,11 @@ class _Queued:
     request: PreparedRequest
     future: Future
     enqueued_at: float = field(default_factory=time.perf_counter)
+
+    @property
+    def deadline(self) -> float:
+        wait_ms = self.request.metadata.get("deadline_ms") or 0.0
+        return self.enqueued_at + max(0.0, float(wait_ms)) / 1000.0
 
 
 class _FreeList:
@@ -286,6 +293,8 @@ class ContinuousEngine:
         self.steps_run = 0
         self.completed = 0
         self.failed = 0
+        # 0: advance every admitted request at every step (stock behaviour).
+        self.step_tokens = int(os.environ.get("OMNIVOICE_ENGINE_STEP_TOKENS", "0"))
 
     # ------------------------------------------------------------------ queue
     def submit(self, request: PreparedRequest) -> Future:
@@ -426,13 +435,21 @@ class ContinuousEngine:
     def _admit_locked(self) -> None:
         query_use = sum(self._query_cost(a) for a in self._active)
         kv_use = sum(a.request.packed_len for a in self._active)
+        by_deadline = self.step_tokens > 0
+        if by_deadline and len(self._pending) > 1:
+            ordered = sorted(self._pending, key=lambda q: (q.deadline, q.enqueued_at))
+            self._pending.clear()
+            self._pending.extend(ordered)
         while self._pending and len(self._active) < self.config.max_active:
             item = self._pending[0]
             request = item.request
-            if query_use + request.packed_len > self.config.max_tokens_per_step:
-                break
-            if kv_use + request.packed_len > self.config.max_kv_tokens_per_step:
-                break
+            # Deadline mode enforces token budgets on each subset in step().
+            # Only store and slot limits apply at admission.
+            if not by_deadline:
+                if query_use + request.packed_len > self.config.max_tokens_per_step:
+                    break
+                if kv_use + request.packed_len > self.config.max_kv_tokens_per_step:
+                    break
             if item.future.cancelled():
                 self._pending.popleft()
                 continue
@@ -458,6 +475,7 @@ class ContinuousEngine:
                     store_offset=offset,
                     enqueued_at=item.enqueued_at,
                     admitted_at=time.perf_counter(),
+                    deadline=item.deadline,
                 )
             )
             query_use += request.packed_len
@@ -485,6 +503,8 @@ class ContinuousEngine:
             active = list(self._active)
         if not active:
             return 0
+        if self.step_tokens > 0:
+            active = self._most_urgent(active)
         try:
             with torch.inference_mode():
                 self._step(active)
@@ -492,6 +512,24 @@ class ContinuousEngine:
             self._fail_active(exc)
             raise
         return len(self._active)
+
+    def _most_urgent(self, active: list[_Active]) -> list[_Active]:
+        """The requests due first, up to about ``step_tokens`` packed query rows."""
+        chosen: list[_Active] = []
+        query_use = kv_use = 0
+        for item in sorted(active, key=lambda a: (a.deadline, a.enqueued_at)):
+            cost = self._query_cost(item)
+            kv = item.request.packed_len
+            if chosen and (
+                query_use >= self.step_tokens
+                or query_use + cost > self.config.max_tokens_per_step
+                or kv_use + kv > self.config.max_kv_tokens_per_step
+            ):
+                break
+            chosen.append(item)
+            query_use += cost
+            kv_use += kv
+        return chosen
 
     def _step(self, active: list[_Active]) -> None:
         device = self.device
@@ -655,9 +693,11 @@ class ContinuousEngine:
                 remaining.append(item)
         self.steps_run += 1
         with self._lock:
-            # Requests admitted by a concurrent submit cannot exist: admission only
-            # happens on this thread, so the active list is exactly ``active``.
-            self._active = remaining
+            # Only this thread admits work. Preserve requests that did not
+            # advance in this step alongside those that still need more steps.
+            stepped = {id(item) for item in active}
+            waiting = [a for a in self._active if id(a) not in stepped]
+            self._active = waiting + remaining
         if finished:
             self._complete(finished)
 
