@@ -128,10 +128,12 @@ class _CUDAGraphForward:
         self._graphs[key] = entry
         self._graphs.move_to_end(key)
         while self.max_graphs > 0 and len(self._graphs) > self.max_graphs:
-            evicted_key, _ = self._graphs.popitem(last=False)
+            evicted_key, evicted_entry = self._graphs.popitem(last=False)
+            # Drop the graph and static buffers immediately. The caching allocator
+            # can reuse their storage; flushing its global cache on every LRU
+            # eviction also disrupts allocations unrelated to this graph.
+            del evicted_entry
             logger.info("Evicted CUDA Graph for shape %s", evicted_key)
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
         logger.info("CUDA Graph captured for shape %s", key)
         return entry
 
@@ -228,9 +230,7 @@ class _CUDAGraphForward:
             )
         )
 
-        expected_codebooks = int(
-            getattr(self._model.config, "num_audio_codebook", 0)
-        )
+        expected_codebooks = int(getattr(self._model.config, "num_audio_codebook", 0))
         if num_audio_codebook != expected_codebooks:
             raise ValueError(
                 "CUDA Graph prewarm shape codebook dimension does not match "
@@ -266,6 +266,9 @@ class FasterRunner(BaseRunner):
         dtype: Model dtype string.
     """
 
+    _supports_split_cfg = True
+    _supports_graph_memory = True
+
     def __init__(
         self,
         device: str = "cuda",
@@ -273,15 +276,36 @@ class FasterRunner(BaseRunner):
         dtype: str = "fp16",
         decode_postprocess_workers: int = 0,
         max_cuda_graphs: int = 32,
+        audio_decode_batch_size: int = 1,
+        disable_unused_kv_cache: bool = False,
+        split_cfg: bool = False,
+        max_cuda_graph_row_tokens: int = 0,
+        cuda_graph_capture_after_calls: int = 0,
+        fused_rope: bool = False,
     ) -> None:
+        if (
+            not isinstance(cuda_graph_capture_after_calls, int)
+            or isinstance(cuda_graph_capture_after_calls, bool)
+            or cuda_graph_capture_after_calls < 0
+        ):
+            raise ValueError("cuda_graph_capture_after_calls must be an integer >= 0")
+        if cuda_graph_capture_after_calls and not max_cuda_graph_row_tokens:
+            raise ValueError("Deferred capture requires --max-cuda-graph-row-tokens")
         super().__init__(
             device=device,
             model_id=model_id,
             dtype=dtype,
             decode_postprocess_workers=decode_postprocess_workers,
+            audio_decode_batch_size=audio_decode_batch_size,
+            disable_unused_kv_cache=disable_unused_kv_cache,
+            split_cfg=split_cfg,
+            max_cuda_graph_row_tokens=max_cuda_graph_row_tokens,
+            fused_rope=fused_rope,
         )
         self._graph_forward: _CUDAGraphForward | None = None
+        self._graph_memory: Any | None = None
         self.max_cuda_graphs = max(0, int(max_cuda_graphs))
+        self.cuda_graph_capture_after_calls = cuda_graph_capture_after_calls
 
     def load_model(self) -> None:
         """Load model and install CUDA Graph forward wrapper."""
@@ -291,14 +315,61 @@ class FasterRunner(BaseRunner):
             max_graphs=self.max_cuda_graphs,
         )
         self._model.forward = self._graph_forward
+        self._install_graph_memory_policy()
+        self._install_split_cfg()
         logger.info(
             "FasterRunner ready (CUDA Graph wrapper installed, max_graphs=%d).",
             self.max_cuda_graphs,
         )
 
+    def _install_graph_memory_policy(self) -> None:
+        """Install before CFG, with every allocation decision on the GPU owner."""
+        if not self.max_cuda_graph_row_tokens:
+            return
+        if self._graph_forward is None:
+            raise RuntimeError("CUDA Graph wrapper must exist before memory policy.")
+        from omnivoice_triton.models.graph_memory import MemoryBoundGraphForward
+
+        self._graph_memory = MemoryBoundGraphForward(
+            self._graph_forward,
+            max_row_tokens=self.max_cuda_graph_row_tokens,
+            capture_after_calls=self.cuda_graph_capture_after_calls,
+        )
+        self._model.forward = self._graph_memory
+        if not self._graph_memory.profile.qualified:
+            logger.warning(
+                "Graph memory architecture is unqualified (%s); using eager forward.",
+                self._graph_memory.profile.reason,
+            )
+
+    def get_inference_optimization_metrics(self) -> dict[str, Any]:
+        metrics = super().get_inference_optimization_metrics()
+        metrics["max_cuda_graph_row_tokens"] = self.max_cuda_graph_row_tokens
+        metrics["cuda_graph_capture_after_calls"] = self.cuda_graph_capture_after_calls
+        metrics["cuda_graph_memory"] = (
+            self._graph_memory.metrics() if self._graph_memory is not None else None
+        )
+        return metrics
+
     def unload_model(self) -> None:
         """Release graphs and unload model."""
+        self._prepare_fused_rope_unload()
+        self._detach_fused_rope_outer()
+        if self._graph_memory is not None:
+            # Split.disable restores its saved outer forward, so disable it before
+            # restoring the original forward and releasing the memory wrapper.
+            if self._split_cfg_patch is not None:
+                self._split_cfg_patch.disable()
+                self._split_cfg_patch = None
+            if self._model is not None and self._graph_forward is not None:
+                self._model.forward = self._graph_forward._original_forward
+            self._graph_memory = None
         if self._graph_forward is not None:
+            if self._fused_rope_patch is not None and self._model is not None:
+                if self._split_cfg_patch is not None:
+                    self._split_cfg_patch.disable()
+                    self._split_cfg_patch = None
+                self._model.forward = self._graph_forward._original_forward
             self._graph_forward.clear()
             self._graph_forward = None
         super().unload_model()
@@ -314,8 +385,22 @@ class FasterRunner(BaseRunner):
         shapes: list[tuple[int, int, int]] | tuple[tuple[int, int, int], ...],
     ) -> dict[str, Any]:
         """Pre-capture CUDA Graphs for known hot-path shapes."""
+        if self.fused_rope and shapes:
+            raise ValueError(
+                "Fused RoPE must warm through real generation, not raw graph prewarm."
+            )
         if self._graph_forward is None:
             return {"capture_count": 0, "shapes": [], "warmed_shapes": []}
+        if self.max_cuda_graph_row_tokens and shapes:
+            raise ValueError(
+                "Graph memory policy prewarm must use real generation requests; "
+                "raw shape capture would bypass memory admission."
+            )
+        if self.split_cfg and shapes:
+            raise ValueError(
+                "Split CFG prewarm needs conditional/target lengths; warm through "
+                "real generation requests instead of raw shape tuples."
+            )
 
         warmed_shapes: list[list[int]] = []
         for shape in shapes:
