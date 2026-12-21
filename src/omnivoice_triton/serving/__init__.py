@@ -11,6 +11,7 @@ from omnivoice_triton.serving.batching import (
     is_cuda_fault,
     prompt_to_cpu,
 )
+from omnivoice_triton.serving.continuous_batcher import ContinuousBatcher
 from omnivoice_triton.serving.gpu_metrics import BatchGpuMetrics, GPUMetricsMonitor
 from omnivoice_triton.serving.worker_lifecycle import (
     WorkerCallbackConfig,
@@ -22,6 +23,7 @@ __all__ = [
     "BatchedGenerationResult",
     "BatchGpuMetrics",
     "ClonePromptCache",
+    "ContinuousBatcher",
     "CudaFaultError",
     "GenerationBatchKey",
     "GenerationBatcher",

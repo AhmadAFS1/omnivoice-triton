@@ -35,10 +35,12 @@ from omnivoice import OmniVoiceGenerationConfig
 from omnivoice.utils.lang_map import LANG_NAME_TO_ID, lang_display_name
 
 from omnivoice_triton import ALL_RUNNER_NAMES, __version__, create_runner
+from omnivoice_triton.engine.engine import EngineConfig
 from omnivoice_triton.models.base_runner import require_cuda_available
 from omnivoice_triton.models.graph_memory import GraphMemoryAdmissionError
 from omnivoice_triton.serving import (
     ClonePromptCache,
+    ContinuousBatcher,
     GenerationBatcher,
     GenerationBatchKey,
     GPUMetricsMonitor,
@@ -354,6 +356,98 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=4096,
         help="Maximum callers waiting for shared responses (HTTP 429 when full).",
+    )
+    parser.add_argument(
+        "--engine",
+        choices=("legacy", "continuous"),
+        default="legacy",
+        help=(
+            "Generation scheduler. 'continuous' packs every active request into one "
+            "row-free forward per decoding step (iteration-level batching); 'legacy' "
+            "merges compatible requests into model.generate() calls."
+        ),
+    )
+    parser.add_argument(
+        "--engine-max-tokens-per-step",
+        type=int,
+        default=4096,
+        help="Continuous engine: packed token budget (cond + uncond) per step.",
+    )
+    parser.add_argument(
+        "--engine-max-active",
+        type=int,
+        default=64,
+        help="Continuous engine: maximum simultaneously decoding requests.",
+    )
+    parser.add_argument(
+        "--engine-max-sequence-len",
+        type=int,
+        default=1024,
+        help="Continuous engine: longest conditional sequence admitted.",
+    )
+    parser.add_argument(
+        "--engine-buckets",
+        default=None,
+        help=(
+            "Continuous engine: packed-token CUDA Graph buckets (comma separated). "
+            "Default: 128-token steps to 2048, 256 to 4096, 512 beyond."
+        ),
+    )
+    parser.add_argument(
+        "--engine-no-cuda-graphs",
+        action="store_true",
+        default=False,
+        help="Continuous engine: run the packed forward eagerly.",
+    )
+    parser.add_argument(
+        "--engine-attention",
+        choices=("auto", "flash_varlen", "sdpa_blockdiag", "sdpa_padded"),
+        default="auto",
+        help="Continuous engine: variable-length attention backend.",
+    )
+    parser.add_argument(
+        "--engine-decode-batch-size",
+        type=int,
+        default=8,
+        help="Continuous engine: codec decode batch for equal-length outputs.",
+    )
+    parser.add_argument(
+        "--engine-postprocess-workers",
+        type=int,
+        default=2,
+        help="Continuous engine: CPU threads for audio post-processing.",
+    )
+    parser.add_argument(
+        "--engine-prefix-cache-refresh",
+        type=int,
+        default=0,
+        help=(
+            "Continuous engine: reuse each request's prefix (style/text/reference) "
+            "keys and values across decoding steps, recomputing them every N steps "
+            "(0 = recompute every step, exact upstream math). Approximation; gate "
+            "with the word/speaker quality screen before enabling in production."
+        ),
+    )
+    parser.add_argument(
+        "--engine-max-kv-tokens-per-step",
+        type=int,
+        default=0,
+        help=(
+            "Continuous engine: in-flight key/value token budget when the prefix "
+            "cache is on (default 4x the per-step query budget)."
+        ),
+    )
+    parser.add_argument(
+        "--engine-fp8",
+        action="store_true",
+        default=False,
+        help="Continuous engine: FP8 projections (experimental; slower until fused).",
+    )
+    parser.add_argument(
+        "--engine-no-triton-kernels",
+        action="store_true",
+        default=False,
+        help="Continuous engine: use torch element-wise ops instead of Triton.",
     )
     parser.add_argument("--ip", default="0.0.0.0", help="Server IP to bind to.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Server port.")
@@ -1187,8 +1281,12 @@ def create_app(
     runner_factory: Callable[..., Any] | None = None,
     cuda_graph_capture_after_calls: int = 0,
     fused_rope: bool = False,
+    engine_name: str = "legacy",
+    engine_config: EngineConfig | None = None,
 ) -> FastAPI:
     """Create the FastAPI app."""
+    if engine_name not in {"legacy", "continuous"}:
+        raise ValueError("engine_name must be 'legacy' or 'continuous'.")
     if audio_decode_batch_size < 1:
         raise ValueError("audio_decode_batch_size must be at least 1.")
     if (
@@ -1307,8 +1405,16 @@ def create_app(
             if reporter is not None:
                 reporter.report_now()
 
-        app.state.batcher = GenerationBatcher(
+        batcher_class: Any = GenerationBatcher
+        batcher_options: dict[str, Any] = {}
+        if engine_name == "continuous":
+            batcher_class = ContinuousBatcher
+            batcher_options["engine_config"] = engine_config or EngineConfig(
+                cuda_graphs=resolved_device.startswith("cuda")
+            )
+        app.state.batcher = batcher_class(
             model,
+            **batcher_options,
             collect_ms=batch_collect_ms,
             max_batch_requests=max_batch_requests,
             max_pending_requests=max_pending_requests,
@@ -1320,6 +1426,9 @@ def create_app(
             gpu_metrics_monitor=app.state.gpu_metrics_monitor,
             on_cuda_fault=_handle_cuda_fault,
         )
+        if engine_name == "continuous":
+            # Graph capture and the attention self-test run on the owner thread.
+            await anyio.to_thread.run_sync(app.state.batcher.wait_ready)
         requested_prewarm_batch_sizes = tuple(
             size for size in prewarm_clone_batch_sizes if size <= max_batch_requests
         )
@@ -1427,6 +1536,7 @@ def create_app(
     )
     app.state.model_checkpoint = model_checkpoint
     app.state.runner_name = runner_name
+    app.state.engine_name = engine_name
     app.state.device = resolved_device
     app.state.dtype = dtype
     app.state.load_asr = load_asr
@@ -1513,6 +1623,7 @@ def create_app(
             "cuda_fault": cuda_fault,
             "model": app.state.model_checkpoint,
             "runner": app.state.runner_name,
+            "engine": app.state.engine_name,
             "device": app.state.device,
             "dtype": app.state.dtype,
             "sample_rate": app.state.sample_rate,
@@ -2736,6 +2847,25 @@ def main(argv: list[str] | None = None) -> None:
             option_name="--prewarm-clone-sequence-lengths",
             default=DEFAULT_PREWARM_CLONE_SEQUENCE_LENGTHS,
         )
+        engine_buckets = _parse_positive_int_list(
+            args.engine_buckets,
+            option_name="--engine-buckets",
+            default=(),
+        )
+        engine_config = EngineConfig(
+            max_tokens_per_step=args.engine_max_tokens_per_step,
+            max_active=args.engine_max_active,
+            max_sequence_len=args.engine_max_sequence_len,
+            buckets=tuple(engine_buckets),
+            cuda_graphs=not args.engine_no_cuda_graphs,
+            attention=args.engine_attention,
+            decode_batch_size=args.engine_decode_batch_size,
+            postprocess_workers=args.engine_postprocess_workers,
+            prefix_cache_refresh=args.engine_prefix_cache_refresh,
+            max_kv_tokens_per_step=args.engine_max_kv_tokens_per_step,
+            fp8=args.engine_fp8,
+            triton_kernels=not args.engine_no_triton_kernels,
+        )
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -2784,6 +2914,8 @@ def main(argv: list[str] | None = None) -> None:
         prewarm_clone_batch_sizes=prewarm_clone_batch_sizes,
         prewarm_clone_sequence_lengths=prewarm_clone_sequence_lengths,
         server_port=args.port,
+        engine_name=args.engine,
+        engine_config=engine_config,
     )
 
     uvicorn.run(
