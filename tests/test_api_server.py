@@ -1981,3 +1981,121 @@ def test_clone_registration_reuses_warmed_prompt_and_recovers_from_prepare_error
         assert len(model.prompt_calls) == before
         assert not app.state.clone_prompt_cache._inflight
         assert not app.state.registered_clone_prompts._registration_events
+
+
+def test_silent_retry_generates_fresh_audio_and_keeps_worker_alive(
+    tmp_path, monkeypatch
+):
+    calls = []
+
+    def synthesize(self, *args, **kwargs):
+        calls.append(1)
+        amplitude = 0.0 if len(calls) == 1 else 0.1
+        return [np.full(7200, amplitude, dtype=np.float32)]
+
+    monkeypatch.setenv("OMNIVOICE_RETRY_INAUDIBLE", "1")
+    monkeypatch.setattr(_FakeModel, "generate", synthesize)
+    app = _make_app(tmp_path, [], load_asr=False)
+    with TestClient(app) as client:
+        for text in ("Try this line again.", "The next request should work too."):
+            response = client.post(
+                "/generate",
+                data={"mode": "design", "text": text, "instruct": "female"},
+            )
+            assert response.status_code == 200
+            samples, rate = sf.read(BytesIO(response.content))
+            assert rate == 24000
+            assert np.max(np.abs(samples)) > 0.01
+        assert len(calls) == 3
+
+
+def test_generate_flac_returns_decodable_audio(tmp_path):
+    app = _make_app(tmp_path, [], load_asr=False)
+    with TestClient(app) as client:
+        response = client.post(
+            "/generate",
+            data={
+                "mode": "design",
+                "text": "A brief test.",
+                "instruct": "female",
+                "response_format": "flac",
+            },
+        )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/flac"
+    assert response.content[:4] == b"fLaC"
+    samples, rate = sf.read(BytesIO(response.content))
+    assert rate == 24000
+    assert np.max(np.abs(samples)) > 0.01
+
+
+def test_silent_exhaustion_does_not_cache_or_lose_sibling_deadline(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("OMNIVOICE_RETRY_INAUDIBLE", "1")
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False, response_cache_max_bytes=1000000)
+    app.state.save_dir = None
+    with TestClient(app) as client:
+        seen = []
+        submit = app.state.batcher.submit_async
+
+        async def record(pending):
+            seen.append(pending)
+            return await submit(pending)
+
+        def generate(**kwargs):
+            # Nonzero but below the audibility threshold on both attempts.
+            return [np.full(7200, 0.001, dtype=np.float32)]
+
+        monkeypatch.setattr(app.state.batcher, "submit_async", record)
+        model = created[0].model
+        monkeypatch.setattr(model, "generate", generate)
+        data = {**_design_request()["data"], "deadline_ms": "1250"}
+        failed = client.post("/generate", data=data)
+        assert failed.status_code == 500
+        assert "inaudible" in failed.json()["detail"]
+        assert [p.generation_config.deadline_ms for p in seen] == [1250, 0]
+        assert seen[0].future is not seen[1].future
+        assert seen[0].enqueued_at < seen[1].enqueued_at
+        assert client.get("/health").json()["response_cache"]["entries"] == 0
+        monkeypatch.setattr(
+            model, "generate", lambda **kwargs: [np.full(7200, 0.1, dtype=np.float32)]
+        )
+        recovered = client.post("/generate", data=data)
+        assert recovered.status_code == 200
+        assert recovered.headers["x-omnivoice-response-source"] == "generated"
+
+
+def test_flac_cache_preserves_content_type_and_inference_metadata(tmp_path):
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False, response_cache_max_bytes=1000000)
+    app.state.save_dir = None
+    with TestClient(app) as client:
+        data = {**_design_request()["data"], "response_format": "flac"}
+        first = client.post("/generate", data=data)
+        hit = client.post("/generate", data=data)
+        assert first.status_code == hit.status_code == 200
+        assert first.headers["x-omnivoice-inference-executed"] == "true"
+        assert hit.headers["x-omnivoice-inference-executed"] == "false"
+        assert hit.headers["x-omnivoice-response-source"] == "cache"
+        assert hit.headers["content-type"] == "audio/flac"
+        assert hit.headers["content-disposition"].endswith('"omnivoice.flac"')
+        assert first.content == hit.content
+        wav = client.post("/generate", **_design_request())
+        assert wav.headers["content-type"] == "audio/wav"
+        assert wav.content[:4] == b"RIFF"
+        assert len(created[0].model.calls) == 2
+
+
+def test_invalid_lesson_options_rejected_before_generation(tmp_path):
+    created = []
+    app = _make_app(tmp_path, created, load_asr=False)
+    with TestClient(app) as client:
+        data = _design_request()["data"]
+        invalid = client.post("/generate", data={**data, "response_format": "mp3"})
+        assert invalid.status_code == 400
+        for value in ("nan", "inf", "-inf"):
+            invalid = client.post("/generate", data={**data, "deadline_ms": value})
+            assert invalid.status_code == 422
+        assert not created[0].model.calls

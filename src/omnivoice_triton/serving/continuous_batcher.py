@@ -57,7 +57,7 @@ def prepare_pending(model: Any, pending: PendingGeneration) -> PreparedRequest:
             config, "postprocess_mode", "full" if config.postprocess_output else "off"
         )
     )
-    return prepare_request(
+    prepared = prepare_request(
         model,
         request_id=pending.request_id,
         text=pending.text,
@@ -70,6 +70,8 @@ def prepare_pending(model: Any, pending: PendingGeneration) -> PreparedRequest:
         duration=pending.duration,
         postprocess_mode=postprocess_mode,
     )
+    prepared.metadata["deadline_ms"] = getattr(config, "deadline_ms", None)
+    return prepared
 
 
 def engine_handles(pending: PendingGeneration) -> bool:
